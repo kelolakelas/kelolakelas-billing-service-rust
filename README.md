@@ -35,3 +35,13 @@ Set INTERNAL_SERVICE_CREDENTIAL for the two diagnostics GETs under
 /internal/billing. Empty credentials disable access. The two internal POST
 contracts are measured against Go in the Gateway fixture, with implementation
 owned by the invoice work.
+
+## Internal invoice profile (KEL-260)
+
+Set `BILLING_INVOICE_ENABLED=true` and `INTERNAL_SERVICE_CREDENTIAL` to
+enable the four internal POST contracts and writable PostgreSQL sessions.
+The default profile remains read-only. Configure `DUITKU_API_BASE_URL`,
+`DUITKU_API_KEY`, `DUITKU_MERCHANT_CODE` and the optional Resend transport
+for the local simulator. The provider call runs after the enrollment claim
+commits. A retry uses the stored order, amount and payment method. The
+profile starts no background workers.

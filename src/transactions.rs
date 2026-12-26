@@ -14,7 +14,7 @@ use time::{OffsetDateTime, PrimitiveDateTime, format_description::well_known::Rf
 use uuid::Uuid;
 
 // Explicit projection keeps internal billing fields out of the API.
-const SELECT:&str="SELECT t.id, t.merchant_order_id, t.tenant_id, t.parent_id, t.student_id,
+pub(crate) const SELECT:&str="SELECT t.id, t.merchant_order_id, t.tenant_id, t.parent_id, t.student_id,
     t.enrollment_id, t.voucher_id, t.subtotal_amount, t.discount_amount, t.gross_amount,
     t.platform_fee, t.payment_gateway_fee, t.net_amount, t.platform_fee_policy_version,
     t.platform_fee_percent_bps, t.platform_fee_fixed, t.currency, t.status, t.payment_gateway_provider,
@@ -32,7 +32,7 @@ pub fn timestamp(value: PrimitiveDateTime) -> String {
         .expect("UTC database timestamp")
 }
 
-fn response(row: PgRow) -> std::result::Result<Value, sqlx::Error> {
+pub(crate) fn response(row: PgRow) -> std::result::Result<Value, sqlx::Error> {
     let status: String = row.try_get("status")?;
     let expires: Option<PrimitiveDateTime> = row.try_get("invoice_expires_at")?;
     let payable =

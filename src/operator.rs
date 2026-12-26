@@ -292,7 +292,7 @@ async fn platform(
     ))
 }
 
-fn internal(service: &Service, headers: &HeaderMap) -> Result<()> {
+pub(crate) fn internal(service: &Service, headers: &HeaderMap) -> Result<()> {
     let credential = headers
         .get("x-internal-service-credential")
         .map(|v| v.as_bytes())
