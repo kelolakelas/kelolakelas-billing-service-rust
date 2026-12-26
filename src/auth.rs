@@ -18,6 +18,8 @@ struct Claims {
     role_id: String,
     member_id: String,
     is_parent: bool,
+    is_platform_admin: bool,
+    platform_factor_version: i64,
     exp: Option<f64>,
     nbf: Option<f64>,
 }
@@ -56,11 +58,7 @@ pub enum Scope {
     Parent(Uuid),
 }
 
-pub async fn authorize(
-    service: &Service,
-    headers: &HeaderMap,
-    allow_parent: bool,
-) -> Result<Scope> {
+fn authenticated(service: &Service, headers: &HeaderMap) -> Result<Claims> {
     let token = headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -68,8 +66,16 @@ pub async fn authorize(
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
         .ok_or(Error(StatusCode::UNAUTHORIZED, "Authorization required"))?
         .1;
-    let claims = parse(token, &service.secret)
-        .ok_or(Error(StatusCode::UNAUTHORIZED, "Invalid or expired token"))?;
+    parse(token, &service.secret).ok_or(Error(StatusCode::UNAUTHORIZED, "Invalid or expired token"))
+}
+
+pub async fn authorize(
+    service: &Service,
+    headers: &HeaderMap,
+    allow_parent: bool,
+    permission: &str,
+) -> Result<Scope> {
+    let claims = authenticated(service, headers)?;
     let denied = Error(StatusCode::FORBIDDEN, "Permission denied");
     if claims.is_parent {
         if !allow_parent {
@@ -88,12 +94,12 @@ pub async fn authorize(
     let tenant = required(&claims.tenant_id)?;
     let role = required(&claims.role_id)?;
     let member = required(&claims.member_id)?;
-    let mut request = Request::new(Struct {
+    let request = Request::new(Struct {
         fields: [
             ("role_id", role.to_string()),
             ("member_id", member.to_string()),
             ("tenant_id", tenant.to_string()),
-            ("permission", "billing:read".into()),
+            ("permission", permission.into()),
         ]
         .into_iter()
         .map(|(key, value)| {
@@ -106,6 +112,68 @@ pub async fn authorize(
         })
         .collect(),
     });
+    if check(
+        service,
+        headers,
+        request,
+        "/tenant.PermissionService/CheckPermission",
+    )
+    .await?
+    {
+        Ok(Scope::Tenant(tenant))
+    } else {
+        Err(denied)
+    }
+}
+
+pub async fn platform(service: &Service, headers: &HeaderMap) -> Result<()> {
+    let claims = authenticated(service, headers)?;
+    let denied = Error(StatusCode::FORBIDDEN, "Platform access required");
+    let user = Uuid::parse_str(&claims.user_id)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or(denied)?;
+    if !claims.is_platform_admin || claims.platform_factor_version <= 0 {
+        return Err(denied);
+    }
+    let request = Request::new(Struct {
+        fields: [
+            (
+                "user_id".into(),
+                Value {
+                    kind: Some(Kind::StringValue(user.to_string())),
+                },
+            ),
+            (
+                "platform_factor_version".into(),
+                Value {
+                    kind: Some(Kind::NumberValue(claims.platform_factor_version as f64)),
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    });
+    if check(
+        service,
+        headers,
+        request,
+        "/tenant.PlatformAdminService/CheckActive",
+    )
+    .await?
+    {
+        Ok(())
+    } else {
+        Err(denied)
+    }
+}
+
+async fn check(
+    service: &Service,
+    headers: &HeaderMap,
+    mut request: Request<Struct>,
+    path: &'static str,
+) -> Result<bool> {
     if let Some(id) = headers
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
@@ -129,7 +197,7 @@ pub async fn authorize(
         client
             .unary::<Struct, Struct, _>(
                 request,
-                PathAndQuery::from_static("/tenant.PermissionService/CheckPermission"),
+                PathAndQuery::from_static(path),
                 tonic_prost::ProstCodec::default(),
             )
             .await
@@ -143,7 +211,7 @@ pub async fn authorize(
         .get("allowed")
         .and_then(|v| v.kind.as_ref())
     {
-        Some(Kind::BoolValue(true)) => Ok(Scope::Tenant(tenant)),
-        _ => Err(denied),
+        Some(Kind::BoolValue(true)) => Ok(true),
+        _ => Ok(false),
     }
 }

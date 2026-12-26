@@ -25,3 +25,13 @@ PostgreSQL sessions and serves six GET routes on PORT (default 8082).
 Parents can read their own transactions. Tenant reads require billing:read
 with a verified role, tenant and membership. The fixture and differential
 runner live in Gateway Rust under ops/local/finance.
+
+## Operator and tenant reads (KEL-261)
+
+The tenant bank and withdrawal routes require billing:withdraw and mask
+account numbers. Voucher reads require voucher:read. The platform queue
+checks the live assignment and factor version through Identity on each call.
+Set INTERNAL_SERVICE_CREDENTIAL for the two diagnostics GETs under
+/internal/billing. Empty credentials disable access. The two internal POST
+contracts are measured against Go in the Gateway fixture, with implementation
+owned by the invoice work.

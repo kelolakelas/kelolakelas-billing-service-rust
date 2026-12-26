@@ -51,11 +51,12 @@ async fn main() -> Result<(), &'static str> {
         .ok()
         .filter(|n| *n > 0)
         .unwrap_or(3000);
-    let app = kelolakelas_billing_service_rust::router(
+    let app = kelolakelas_billing_service_rust::router_with_credential(
         db,
         secret,
         identity,
         Duration::from_millis(timeout),
+        value("INTERNAL_SERVICE_CREDENTIAL", ""),
     );
     let port = value("PORT", "8082")
         .parse::<u16>()

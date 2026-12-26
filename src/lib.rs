@@ -1,5 +1,6 @@
 //! Read-only Billing API for the Go-owned PostgreSQL schema.
 mod auth;
+mod operator;
 mod query;
 mod transactions;
 use auth::Scope;
@@ -46,12 +47,24 @@ fn success(message: &str, data: Value) -> Response {
 #[derive(Clone)]
 struct Service {
     db: PgPool,
+    internal: Arc<[u8]>,
     secret: Arc<[u8]>,
     identity: Channel,
     timeout: Duration,
 }
 pub fn router(db: PgPool, secret: String, identity: Endpoint, timeout: Duration) -> Router {
+    router_with_credential(db, secret, identity, timeout, String::new())
+}
+
+pub fn router_with_credential(
+    db: PgPool,
+    secret: String,
+    identity: Endpoint,
+    timeout: Duration,
+    credential: String,
+) -> Router {
     let service = Service {
+        internal: Arc::from(credential.into_bytes()),
         db,
         secret: Arc::from(secret.into_bytes()),
         identity: identity.connect_lazy(),
@@ -66,8 +79,10 @@ pub fn router(db: PgPool, secret: String, identity: Endpoint, timeout: Duration)
                 .route("/transactions/summary", get(summary))
                 .route("/transactions/export", get(export))
                 .route("/wallet", get(wallet))
-                .route("/ledger", get(ledger)),
+                .route("/ledger", get(ledger))
+                .merge(operator::tenant_routes()),
         )
+        .merge(operator::other_routes())
         .with_state(service)
 }
 
@@ -76,7 +91,7 @@ async fn list(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Result<Response> {
-    let scope = auth::authorize(&service, &headers, true).await?;
+    let scope = auth::authorize(&service, &headers, true, "billing:read").await?;
     let data = transactions::list(&service.db, &scope, &Params::new(raw)).await?;
     Ok(success("Transactions fetched successfully", data))
 }
@@ -86,12 +101,12 @@ async fn detail(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    let scope = auth::authorize(&service, &headers, true).await?;
+    let scope = auth::authorize(&service, &headers, true, "billing:read").await?;
     let data = transactions::detail(&service.db, &scope, &id).await?;
     Ok(success("Transaction fetched successfully", data))
 }
-async fn tenant(service: &Service, headers: &HeaderMap) -> Result<Uuid> {
-    match auth::authorize(service, headers, false).await? {
+async fn tenant(service: &Service, headers: &HeaderMap, permission: &str) -> Result<Uuid> {
+    match auth::authorize(service, headers, false, permission).await? {
         Scope::Tenant(id) => Ok(id),
         Scope::Parent(_) => Err(Error(StatusCode::FORBIDDEN, "Permission denied")),
     }
@@ -101,7 +116,7 @@ async fn summary(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Result<Response> {
-    let id = tenant(&service, &headers).await?;
+    let id = tenant(&service, &headers, "billing:read").await?;
     let data = transactions::summary(&service.db, id, &Params::new(raw)).await?;
     Ok(success("Sales summary fetched successfully", data))
 }
@@ -110,12 +125,12 @@ async fn export(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Result<Response> {
-    let id = tenant(&service, &headers).await?;
+    let id = tenant(&service, &headers, "billing:read").await?;
     transactions::export(service.db, Scope::Tenant(id), &Params::new(raw)).await
 }
 
 async fn wallet(State(service): State<Service>, headers: HeaderMap) -> Result<Response> {
-    let id = tenant(&service, &headers).await?;
+    let id = tenant(&service, &headers, "billing:read").await?;
     let (available, pending) = sqlx::query_as::<_, (i64, i64)>(
         "SELECT available_balance,pending_balance FROM wallets WHERE tenant_id=$1",
     )
@@ -140,7 +155,7 @@ async fn ledger(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Result<Response> {
-    let id = tenant(&service, &headers).await?;
+    let id = tenant(&service, &headers, "billing:read").await?;
     let page = Params::new(raw).page()?;
     let error = Error(
         StatusCode::INTERNAL_SERVER_ERROR,
