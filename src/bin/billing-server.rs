@@ -34,11 +34,20 @@ async fn main() -> Result<(), &'static str> {
     } else {
         raw.parse().map_err(|_| "invalid DATABASE_URL")?
     };
+    let invoices = match value("BILLING_INVOICE_ENABLED", "false").as_str() {
+        "true" => true,
+        "false" => false,
+        _ => return Err("invalid BILLING_INVOICE_ENABLED"),
+    };
     let db = PgPoolOptions::new()
         .max_connections(100)
-        .connect_with(
-            options.options([("timezone", "UTC"), ("default_transaction_read_only", "on")]),
-        )
+        .connect_with(options.options([
+            ("timezone", "UTC"),
+            (
+                "default_transaction_read_only",
+                if invoices { "off" } else { "on" },
+            ),
+        ]))
         .await
         .map_err(|_| "database unavailable")?;
     let identity = Endpoint::from_shared(format!(
@@ -51,13 +60,15 @@ async fn main() -> Result<(), &'static str> {
         .ok()
         .filter(|n| *n > 0)
         .unwrap_or(3000);
-    let app = kelolakelas_billing_service_rust::router_with_credential(
-        db,
-        secret,
-        identity,
-        Duration::from_millis(timeout),
-        value("INTERNAL_SERVICE_CREDENTIAL", ""),
-    );
+    let credential = value("INTERNAL_SERVICE_CREDENTIAL", "");
+    let timeout = Duration::from_millis(timeout);
+    let app = if invoices {
+        kelolakelas_billing_service_rust::invoice_router(db, secret, identity, timeout, credential)?
+    } else {
+        kelolakelas_billing_service_rust::router_with_credential(
+            db, secret, identity, timeout, credential,
+        )
+    };
     let port = value("PORT", "8082")
         .parse::<u16>()
         .map_err(|_| "invalid PORT")?;

@@ -1,5 +1,6 @@
 //! Read-only Billing API for the Go-owned PostgreSQL schema.
 mod auth;
+mod invoice;
 mod operator;
 mod query;
 mod transactions;
@@ -70,6 +71,30 @@ pub fn router_with_credential(
         identity: identity.connect_lazy(),
         timeout,
     };
+    read_routes().with_state(service)
+}
+
+pub fn invoice_router(
+    db: PgPool,
+    secret: String,
+    identity: Endpoint,
+    timeout: Duration,
+    credential: String,
+) -> std::result::Result<Router, &'static str> {
+    if credential.is_empty() {
+        return Err("INTERNAL_SERVICE_CREDENTIAL is required");
+    }
+    let service = Service {
+        db,
+        secret: secret.into_bytes().into(),
+        internal: credential.into_bytes().into(),
+        identity: identity.connect_lazy(),
+        timeout,
+    };
+    Ok(read_routes().merge(invoice::routes()?).with_state(service))
+}
+
+fn read_routes() -> Router<Service> {
     Router::new()
         .nest(
             "/api/v1/billing",
@@ -83,7 +108,6 @@ pub fn router_with_credential(
                 .merge(operator::tenant_routes()),
         )
         .merge(operator::other_routes())
-        .with_state(service)
 }
 
 async fn list(
