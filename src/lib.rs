@@ -1,4 +1,4 @@
-//! Read-only Billing API for the Go-owned PostgreSQL schema.
+//! Billing API for the Go-owned PostgreSQL schema.
 mod auth;
 mod invoice;
 mod operator;

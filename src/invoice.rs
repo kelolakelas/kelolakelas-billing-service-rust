@@ -1,3 +1,4 @@
+mod callback;
 mod checkout;
 mod provider;
 use crate::{Error, Result, Service, json_response, operator, success, transactions};
@@ -51,9 +52,11 @@ fn failure(error: Error) -> Response {
 pub fn routes() -> std::result::Result<Router<Service>, &'static str> {
     let provider = Arc::new(provider::Settings::load()?);
     Ok(Router::new()
+        .route("/api/v1/billing/webhooks/duitku", post(callback::webhook))
         .nest(
             "/internal/billing",
             Router::new()
+                .route("/reconciliations/requeue", post(callback::requeue))
                 .route("/transactions", post(generate))
                 .route("/transactions/cancel", post(cancel))
                 .route("/vouchers/preview", post(preview))
