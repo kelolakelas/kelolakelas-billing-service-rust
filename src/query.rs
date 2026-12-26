@@ -44,7 +44,10 @@ impl Params {
         }
         Self(params)
     }
-    fn get(&self, key: &str) -> &str {
+    pub fn has(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+    pub fn get(&self, key: &str) -> &str {
         self.0.get(key).map(String::as_str).unwrap_or("")
     }
     pub fn page(&self) -> Result<Page> {
