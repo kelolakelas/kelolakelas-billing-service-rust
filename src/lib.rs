@@ -1,1 +1,176 @@
-//! KelolaKelas Billing Rust workspace.
+//! Read-only Billing API for the Go-owned PostgreSQL schema.
+mod auth;
+mod query;
+mod transactions;
+use auth::Scope;
+use axum::{
+    Json, Router,
+    extract::{Path, RawQuery, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use query::Params;
+use serde_json::{Value, json};
+use sqlx::{PgPool, Row};
+use std::{sync::Arc, time::Duration};
+use tonic::transport::{Channel, Endpoint};
+use uuid::Uuid;
+
+#[derive(Clone, Copy)]
+struct Error(StatusCode, &'static str);
+type Result<T> = std::result::Result<T, Error>;
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        json_response(
+            self.0,
+            json!({"status":"error","message":self.1,"data":null}),
+        )
+    }
+}
+fn json_response(status: StatusCode, body: Value) -> Response {
+    (
+        status,
+        [("content-type", "application/json; charset=utf-8")],
+        Json(body),
+    )
+        .into_response()
+}
+fn success(message: &str, data: Value) -> Response {
+    json_response(
+        StatusCode::OK,
+        json!({"status":"success","message":message,"data":data}),
+    )
+}
+
+#[derive(Clone)]
+struct Service {
+    db: PgPool,
+    secret: Arc<[u8]>,
+    identity: Channel,
+    timeout: Duration,
+}
+pub fn router(db: PgPool, secret: String, identity: Endpoint, timeout: Duration) -> Router {
+    let service = Service {
+        db,
+        secret: Arc::from(secret.into_bytes()),
+        identity: identity.connect_lazy(),
+        timeout,
+    };
+    Router::new()
+        .nest(
+            "/api/v1/billing",
+            Router::new()
+                .route("/transactions", get(list))
+                .route("/transactions/{id}", get(detail))
+                .route("/transactions/summary", get(summary))
+                .route("/transactions/export", get(export))
+                .route("/wallet", get(wallet))
+                .route("/ledger", get(ledger)),
+        )
+        .with_state(service)
+}
+
+async fn list(
+    State(service): State<Service>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Result<Response> {
+    let scope = auth::authorize(&service, &headers, true).await?;
+    let data = transactions::list(&service.db, &scope, &Params::new(raw)).await?;
+    Ok(success("Transactions fetched successfully", data))
+}
+
+async fn detail(
+    State(service): State<Service>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response> {
+    let scope = auth::authorize(&service, &headers, true).await?;
+    let data = transactions::detail(&service.db, &scope, &id).await?;
+    Ok(success("Transaction fetched successfully", data))
+}
+async fn tenant(service: &Service, headers: &HeaderMap) -> Result<Uuid> {
+    match auth::authorize(service, headers, false).await? {
+        Scope::Tenant(id) => Ok(id),
+        Scope::Parent(_) => Err(Error(StatusCode::FORBIDDEN, "Permission denied")),
+    }
+}
+async fn summary(
+    State(service): State<Service>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Result<Response> {
+    let id = tenant(&service, &headers).await?;
+    let data = transactions::summary(&service.db, id, &Params::new(raw)).await?;
+    Ok(success("Sales summary fetched successfully", data))
+}
+async fn export(
+    State(service): State<Service>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Result<Response> {
+    let id = tenant(&service, &headers).await?;
+    transactions::export(service.db, Scope::Tenant(id), &Params::new(raw)).await
+}
+
+async fn wallet(State(service): State<Service>, headers: HeaderMap) -> Result<Response> {
+    let id = tenant(&service, &headers).await?;
+    let (available, pending) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT available_balance,pending_balance FROM wallets WHERE tenant_id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&service.db)
+    .await
+    .map_err(|_| {
+        Error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to fetch wallet balance",
+        )
+    })?
+    .unwrap_or_default();
+    Ok(success(
+        "Wallet balance fetched successfully",
+        json!({"available_balance":available,"pending_balance":pending}),
+    ))
+}
+
+async fn ledger(
+    State(service): State<Service>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Result<Response> {
+    let id = tenant(&service, &headers).await?;
+    let page = Params::new(raw).page()?;
+    let error = Error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Failed to fetch ledger entries",
+    );
+    let total=sqlx::query_scalar("SELECT count(*) FROM ledger_entries e JOIN wallets w ON e.wallet_id=w.id WHERE w.tenant_id=$1")
+        .bind(id).fetch_one(&service.db).await.map_err(|_|error)?;
+    let rows=sqlx::query("SELECT e.id,e.reference_id,e.reference_type,e.amount,e.entry_type,e.description,e.created_at
+        FROM ledger_entries e JOIN wallets w ON e.wallet_id=w.id WHERE w.tenant_id=$1 ORDER BY e.created_at DESC,e.id DESC LIMIT $2 OFFSET $3")
+        .bind(id).bind(page.size).bind(page.offset()).fetch_all(&service.db).await.map_err(|_|error)?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut item = json!({
+            "id":row.try_get::<Uuid,_>("id").map_err(|_|error)?,
+            "reference_id":row.try_get::<Uuid,_>("reference_id").map_err(|_|error)?,
+            "reference_type":row.try_get::<String,_>("reference_type").map_err(|_|error)?,
+            "amount":row.try_get::<i64,_>("amount").map_err(|_|error)?,
+            "entry_type":row.try_get::<String,_>("entry_type").map_err(|_|error)?,
+            "created_at":transactions::timestamp(row.try_get("created_at").map_err(|_|error)?)
+        });
+        if let Some(description) = row
+            .try_get::<Option<String>, _>("description")
+            .map_err(|_| error)?
+        {
+            item["description"] = json!(description);
+        }
+        items.push(item);
+    }
+    Ok(success(
+        "Ledger entries fetched successfully",
+        page.response(items, total),
+    ))
+}
