@@ -8,13 +8,13 @@ use std::{env, time::Duration};
 use time::{PrimitiveDateTime, macros::format_description};
 use tonic::codegen::http::uri::PathAndQuery;
 
-fn value(key: &str, default: &str) -> String {
+pub(super) fn value(key: &str, default: &str) -> String {
     env::var(key)
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| default.into())
 }
-fn number(key: &str, default: i64) -> i64 {
+pub(super) fn number(key: &str, default: i64) -> i64 {
     value(key, "")
         .parse()
         .ok()
@@ -31,12 +31,56 @@ pub(super) struct Settings {
     pub days: i64,
     pub lease: i64,
     http: reqwest::Client,
+    pub(super) academic: reqwest::Client,
     resend: String,
     from: String,
     resend_key: String,
     email: reqwest::Client,
 }
 impl Settings {
+    fn sign(&self, fields: &str) -> String {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.key.as_bytes());
+        hex(hmac::sign(&key, format!("{}{fields}", self.merchant).as_bytes()).as_ref())
+    }
+    pub(super) fn valid(&self, merchant: &str, fields: &str, signature: &str) -> bool {
+        if self.key.is_empty() || merchant != self.merchant {
+            return false;
+        }
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.key.as_bytes());
+        let expected = hmac::sign(&key, self.sign(fields).as_bytes());
+        hmac::verify(&key, signature.as_bytes(), expected.as_ref()).is_ok()
+    }
+    pub(super) async fn confirm(&self, order: &str) -> Option<Confirmation> {
+        let response=self.http.post(format!("{}/transactionStatus",self.base))
+        .header("Accept","application/json")
+        .json(&json!({"merchantCode":self.merchant,"merchantOrderId":order,"signature":self.sign(order)}))
+        .send().await.ok()?.error_for_status().ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let mut body = Vec::new();
+        let mut response = response;
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if body.len() + chunk.len() > 1 << 20 {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body).ok()
+    }
+    pub(super) async fn outcome(&self, to: &str, subject: &str, html: &str) -> bool {
+        if self.from.is_empty() || self.resend_key.is_empty() {
+            return false;
+        }
+        self.email
+            .post(format!("{}/emails", self.resend))
+            .bearer_auth(&self.resend_key)
+            .json(&json!({"from":self.from,"to":[to],"subject":subject,"html":html}))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+    }
+
     pub fn load() -> std::result::Result<Self, &'static str> {
         let callback = value(
             "DUITKU_CALLBACK_URL",
@@ -80,6 +124,7 @@ impl Settings {
             days: number("SUBSCRIPTION_PAYMENT_EXPIRY_PERIOD_DAYS", 14),
             lease: number("TRANSACTION_CLAIM_TIMEOUT_MINUTES", 10),
             http: client("DUITKU_HTTP_TIMEOUT_SECONDS")?,
+            academic: client("ACADEMIC_HTTP_TIMEOUT_SECONDS")?,
             resend: resend.trim_end_matches('/').into(),
             from: value("RESEND_FROM_EMAIL", ""),
             resend_key: value("RESEND_API_KEY", ""),
@@ -167,12 +212,7 @@ pub(super) async fn inquiry(
     amount: i64,
     title: &str,
 ) -> std::result::Result<Invoice, String> {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, settings.key.as_bytes());
-    let signature = hex(hmac::sign(
-        &key,
-        format!("{}{order}{amount}", settings.merchant).as_bytes(),
-    )
-    .as_ref());
+    let signature = settings.sign(&format!("{order}{amount}"));
     let mut body = json!({"merchantCode":settings.merchant,"paymentAmount":amount,"paymentMethod":method,
         "merchantOrderId":order,"productDetails":title,"email":req.sender_email,"customerVaName":req.sender_name,
         "callbackUrl":settings.callback,"returnUrl":settings.return_url,"signature":signature,"expiryPeriod":settings.days*1440});
@@ -278,4 +318,13 @@ async fn send(
         ));
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Confirmation {
+    pub merchant_order_id: String,
+    pub reference: String,
+    pub amount: String,
+    pub status_code: String,
 }
