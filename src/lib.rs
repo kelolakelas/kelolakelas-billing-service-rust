@@ -1,5 +1,6 @@
 //! Billing API for the Go-owned PostgreSQL schema.
 mod auth;
+mod finance;
 mod invoice;
 mod operator;
 mod query;
@@ -91,7 +92,10 @@ pub fn invoice_router(
         identity: identity.connect_lazy(),
         timeout,
     };
-    Ok(read_routes().merge(invoice::routes()?).with_state(service))
+    Ok(read_routes()
+        .merge(invoice::routes()?)
+        .merge(finance::routes())
+        .with_state(service))
 }
 
 fn read_routes() -> Router<Service> {

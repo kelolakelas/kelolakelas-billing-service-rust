@@ -42,6 +42,13 @@ fn mask(number: &str) -> String {
     value
 }
 
+pub(crate) fn account(r: PgRow) -> Value {
+    json!({
+        "id":r.get::<Uuid,_>("id"),"bank_code":r.get::<String,_>("bank_code"),
+        "account_number":mask(r.get("account_number")),"account_name":r.get::<String,_>("account_name"),
+        "is_primary":r.get::<bool,_>("is_primary"),"created_at":timestamp(r.get("created_at"))
+    })
+}
 async fn accounts(State(service): State<Service>, headers: HeaderMap) -> Result<Response> {
     let id = tenant(&service, &headers, "billing:withdraw").await?;
     let error = Error(
@@ -51,30 +58,26 @@ async fn accounts(State(service): State<Service>, headers: HeaderMap) -> Result<
     let rows=sqlx::query("SELECT id,bank_code,account_number,account_name,is_primary,created_at
         FROM bank_accounts WHERE tenant_id=$1 AND deleted_at IS NULL ORDER BY is_primary DESC,created_at ASC")
         .bind(id).fetch_all(&service.db).await.map_err(|_|error)?;
-    let items:Vec<_>=rows.into_iter().map(|r|json!({
-        "id":r.get::<Uuid,_>("id"),"bank_code":r.get::<String,_>("bank_code"),
-        "account_number":mask(r.get("account_number")),"account_name":r.get::<String,_>("account_name"),
-        "is_primary":r.get::<bool,_>("is_primary"),"created_at":timestamp(r.get("created_at"))
-    })).collect();
+    let items: Vec<_> = rows.into_iter().map(account).collect();
     Ok(success(
         "Bank accounts fetched successfully",
         json!({"items":items}),
     ))
 }
 
-const VOUCHER_ERROR: Error = Error(
+pub(crate) const VOUCHER_ERROR: Error = Error(
     StatusCode::INTERNAL_SERVER_ERROR,
     "Failed to manage voucher",
 );
-const WITHDRAWAL_ERROR: Error = Error(
+pub(crate) const WITHDRAWAL_ERROR: Error = Error(
     StatusCode::INTERNAL_SERVER_ERROR,
     "Failed to process withdrawal",
 );
 
-const VOUCHER:&str="SELECT id,code,discount_type,discount_value::float8 AS discount_value,
+pub(crate) const VOUCHER:&str="SELECT id,code,discount_type,discount_value::float8 AS discount_value,
     max_discount_amount,min_transaction_amount,max_uses,current_uses,valid_from,valid_until,is_active,
     created_at,updated_at FROM vouchers WHERE deleted_at IS NULL AND tenant_id=";
-const WITHDRAWAL: &str =
+pub(crate) const WITHDRAWAL: &str =
     "SELECT id,tenant_id,amount,admin_fee,net_amount,status,bank_code_snapshot,
     account_number_snapshot,account_name_snapshot,requested_at,processed_at,cancelled_at,
     decided_by,decided_at,transfer_reference,reject_reason FROM withdrawals WHERE ";
@@ -87,7 +90,7 @@ fn dates(row: &PgRow, data: &mut Value, keys: &[&str]) {
     }
 }
 
-fn voucher_row(row: PgRow) -> Value {
+pub(crate) fn voucher_row(row: PgRow) -> Value {
     let mut data = json!({
         "id":row.get::<Uuid,_>("id"),"code":row.get::<String,_>("code"),
         "discount_type":row.get::<String,_>("discount_type"),"discount_value":row.get::<f64,_>("discount_value"),
@@ -105,7 +108,7 @@ fn voucher_row(row: PgRow) -> Value {
     data
 }
 
-fn withdrawal_row(row: PgRow, platform: bool) -> Value {
+pub(crate) fn withdrawal_row(row: PgRow, platform: bool) -> Value {
     let number = row.get::<String, _>("account_number_snapshot");
     let mut data = json!({
         "id":row.get::<Uuid,_>("id"),"amount":row.get::<i64,_>("amount"),
@@ -134,7 +137,7 @@ fn withdrawal_row(row: PgRow, platform: bool) -> Value {
     data
 }
 
-fn id(raw: &str, message: &'static str) -> Result<Uuid> {
+pub(crate) fn id(raw: &str, message: &'static str) -> Result<Uuid> {
     Uuid::parse_str(raw)
         .ok()
         .filter(|id| !id.is_nil())

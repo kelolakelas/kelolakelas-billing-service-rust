@@ -12,8 +12,8 @@ struct Header {
 }
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct Claims {
-    user_id: String,
+pub(super) struct Claims {
+    pub(super) user_id: String,
     tenant_id: String,
     role_id: String,
     member_id: String,
@@ -58,7 +58,7 @@ pub enum Scope {
     Parent(Uuid),
 }
 
-fn authenticated(service: &Service, headers: &HeaderMap) -> Result<Claims> {
+pub(super) fn authenticated(service: &Service, headers: &HeaderMap) -> Result<Claims> {
     let token = headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -126,7 +126,7 @@ pub async fn authorize(
     }
 }
 
-pub async fn platform(service: &Service, headers: &HeaderMap) -> Result<()> {
+pub async fn platform(service: &Service, headers: &HeaderMap) -> Result<Uuid> {
     let claims = authenticated(service, headers)?;
     let denied = Error(StatusCode::FORBIDDEN, "Platform access required");
     let user = Uuid::parse_str(&claims.user_id)
@@ -162,7 +162,7 @@ pub async fn platform(service: &Service, headers: &HeaderMap) -> Result<()> {
     )
     .await?
     {
-        Ok(())
+        Ok(user)
     } else {
         Err(denied)
     }

@@ -45,3 +45,12 @@ The default profile remains read-only. Configure `DUITKU_API_BASE_URL`,
 for the local simulator. The provider call runs after the enrollment claim
 commits. A retry uses the stored order, amount and payment method. The
 profile starts no background workers.
+
+## Finance mutations (KEL-266)
+
+The writable invoice profile also enables voucher and bank account changes,
+withdrawal holds, cancellation, platform decisions and manual refunds.
+`WITHDRAWAL_MINIMUM_AMOUNT` defaults to 50000 for missing or nonpositive
+values. Wallet and ledger updates share one transaction. A refund records
+pending cleanup for the existing Go worker. Use the Gateway Rust fixture in
+`ops/local/platform-finance` with a disposable migrated database.
