@@ -2,12 +2,12 @@ use super::*;
 use sqlx::{Postgres, Transaction};
 use time::{OffsetDateTime, PrimitiveDateTime};
 
-struct Claim {
-    id: Uuid,
-    order: String,
-    amount: i64,
-    method: String,
-    started: PrimitiveDateTime,
+pub(super) struct Claim {
+    pub id: Uuid,
+    pub order: String,
+    pub amount: i64,
+    pub method: String,
+    pub started: PrimitiveDateTime,
 }
 enum Outcome {
     Existing(Value),
@@ -184,7 +184,7 @@ pub(super) async fn issue(
     };
     let invoice = match provider::inquiry(
         settings,
-        req,
+        (&req.sender_email, &req.sender_name, &req.sender_phone),
         &claim.order,
         &claim.method,
         claim.amount,
@@ -201,17 +201,7 @@ pub(super) async fn issue(
         }
     };
     let mut tx = service.db.begin().await.map_err(|_| FAILED)?;
-    let issued=sqlx::query("UPDATE transactions SET status='pending',expired_at=NULL,invoice_expires_at=$2::timestamp+($8*interval '1 day'),
-        checkout_session_url=$3,payment_intent_id=$4,va_number=nullif($5,''),qr_string=nullif($6,''),app_url=nullif($7,''),
-        invoice_claimed_at=NULL,invoice_failure_reason=NULL,private_payment_email_sent_at=NULL,
-        private_payment_email_claimed_at=NULL,private_payment_email_failure_reason=NULL,updated_at=now()
-        WHERE id=$1 AND status='creating' AND invoice_claimed_at=$2 AND deleted_at IS NULL")
-        .bind(claim.id).bind(claim.started).bind(&invoice.payment_url).bind(&invoice.reference)
-        .bind(invoice.va_number).bind(invoice.qr_string).bind(invoice.app_url).bind(settings.days)
-        .execute(&mut *tx).await.map_err(|_|FAILED)?;
-    if issued.rows_affected() != 1 {
-        return Err(FAILED);
-    }
+    store_invoice(&mut tx, &claim, &invoice, settings.days).await?;
     sqlx::query("DELETE FROM payment_reconciliations WHERE transaction_id=$1 AND kind='release' AND status='pending'")
         .bind(claim.id).execute(&mut *tx).await.map_err(|_|FAILED)?;
     tx.commit().await.map_err(|_| FAILED)?;
@@ -223,4 +213,24 @@ pub(super) async fn issue(
         claim.amount,
         "pending",
     ))
+}
+
+pub(super) async fn store_invoice(
+    tx: &mut PgConnection,
+    claim: &Claim,
+    invoice: &provider::Invoice,
+    days: i64,
+) -> Result<()> {
+    let issued=sqlx::query("UPDATE transactions SET status='pending',expired_at=NULL,invoice_expires_at=$2::timestamp+($8*interval '1 day'),
+        checkout_session_url=$3,payment_intent_id=$4,va_number=nullif($5,''),qr_string=nullif($6,''),app_url=nullif($7,''),
+        invoice_claimed_at=NULL,invoice_failure_reason=NULL,private_payment_email_sent_at=NULL,
+        private_payment_email_claimed_at=NULL,private_payment_email_failure_reason=NULL,updated_at=now()
+        WHERE id=$1 AND status='creating' AND invoice_claimed_at=$2 AND deleted_at IS NULL")
+        .bind(claim.id).bind(claim.started).bind(&invoice.payment_url).bind(&invoice.reference)
+        .bind(&invoice.va_number).bind(&invoice.qr_string).bind(&invoice.app_url).bind(days)
+        .execute(&mut *tx).await.map_err(|_|FAILED)?;
+    if issued.rows_affected() != 1 {
+        return Err(FAILED);
+    }
+    Ok(())
 }

@@ -206,18 +206,19 @@ pub(super) struct Invoice {
 }
 pub(super) async fn inquiry(
     settings: &Settings,
-    req: &Request,
+    contact: (&str, &str, &str),
     order: &str,
     method: &str,
     amount: i64,
     title: &str,
 ) -> std::result::Result<Invoice, String> {
+    let (email, name, phone) = contact;
     let signature = settings.sign(&format!("{order}{amount}"));
     let mut body = json!({"merchantCode":settings.merchant,"paymentAmount":amount,"paymentMethod":method,
-        "merchantOrderId":order,"productDetails":title,"email":req.sender_email,"customerVaName":req.sender_name,
+        "merchantOrderId":order,"productDetails":title,"email":email,"customerVaName":name,
         "callbackUrl":settings.callback,"returnUrl":settings.return_url,"signature":signature,"expiryPeriod":settings.days*1440});
-    if !req.sender_phone.is_empty() {
-        body["phoneNumber"] = json!(req.sender_phone)
+    if !phone.is_empty() {
+        body["phoneNumber"] = json!(phone)
     }
     let reply = settings
         .http
@@ -245,6 +246,16 @@ pub(super) async fn inquiry(
 }
 
 pub(super) async fn email(service: &Service, settings: &Settings, id: Uuid) {
+    if !settings.configured_email() {
+        return;
+    }
+    let valid = sqlx::query("SELECT gross_amount,billing_email,checkout_session_url,payment_intent_id,invoice_expires_at
+        FROM transactions WHERE id=$1 AND status='pending' AND private_schedule_request AND deleted_at IS NULL
+        AND invoice_expires_at>now() AND private_payment_email_sent_at IS NULL")
+        .bind(id).fetch_optional(&service.db).await;
+    if !matches!(valid, Ok(Some(ref row)) if payable(row)) {
+        return;
+    }
     let claim=sqlx::query("UPDATE transactions SET private_payment_email_claimed_at=clock_timestamp(),private_payment_email_failure_reason=NULL,updated_at=now()
         WHERE id=$1 AND private_schedule_request AND status='pending' AND deleted_at IS NULL AND invoice_expires_at>now()
         AND checkout_session_url LIKE 'https://%' AND payment_intent_id<>'' AND billing_email<>'' AND private_payment_email_sent_at IS NULL
@@ -256,7 +267,9 @@ pub(super) async fn email(service: &Service, settings: &Settings, id: Uuid) {
     let row=sqlx::query("SELECT gross_amount,billing_email,checkout_session_url,payment_intent_id,invoice_expires_at
         FROM transactions WHERE id=$1 AND status='pending' AND private_payment_email_claimed_at=$2 AND invoice_expires_at>now()")
         .bind(id).bind(claimed).fetch_optional(&service.db).await;
-    let error = if let Ok(Some(row)) = row {
+    let error = if let Ok(Some(row)) = row
+        && payable(&row)
+    {
         send(settings, id, row).await.err()
     } else {
         Some("invoice no longer payable".into())
@@ -267,6 +280,38 @@ pub(super) async fn email(service: &Service, settings: &Settings, id: Uuid) {
         .bind(id).bind(claimed).bind(error).execute(&service.db).await;
 }
 
+impl Settings {
+    pub(super) fn configured_email(&self) -> bool {
+        !self.from.is_empty() && !self.resend_key.is_empty()
+    }
+}
+
+fn payable(row: &sqlx::postgres::PgRow) -> bool {
+    let address: &str = row.get("billing_email");
+    let Some((local, domain)) = address.split_once('@') else {
+        return false;
+    };
+    let Some(link) = row.get::<Option<&str>, _>("checkout_session_url") else {
+        return false;
+    };
+    let Some(intent) = row.get::<Option<&str>, _>("payment_intent_id") else {
+        return false;
+    };
+    !intent.is_empty()
+        && !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !address.contains(['<', '>', ',', ';'])
+        && !address.chars().any(char::is_whitespace)
+        && url::Url::parse(link).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+        })
+}
+
 async fn send(
     settings: &Settings,
     id: Uuid,
@@ -274,20 +319,6 @@ async fn send(
 ) -> std::result::Result<(), String> {
     let address = row.get::<String, _>("billing_email");
     let link = row.get::<String, _>("checkout_session_url");
-    let url = url::Url::parse(&link).map_err(|_| "invalid link")?;
-    if !address.contains('@')
-        || address.chars().any(char::is_whitespace)
-        || url.scheme() != "https"
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return Err("invalid payment email".into());
-    }
-    if settings.from.is_empty() || settings.resend_key.is_empty() {
-        return Err("email provider is not configured or recipient is empty".into());
-    }
     let key = hex(digest(
         &SHA256,
         row.get::<String, _>("payment_intent_id").as_bytes(),
@@ -297,12 +328,7 @@ async fn send(
         .get::<PrimitiveDateTime, _>("invoice_expires_at")
         .format(format_description!("[year]-[month]-[day] [hour]:[minute]"))
         .map_err(|_| "invalid expiry")?;
-    let escaped = link
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&#34;")
-        .replace('\'', "&#39;");
+    let escaped = escape(&link);
     let html = format!(
         "Tagihan kelas private sebesar IDR {} berlaku hingga {expiry} UTC.<br><a href=\"{escaped}\">Bayar sekarang</a>",
         row.get::<i64, _>("gross_amount")
@@ -318,6 +344,15 @@ async fn send(
         ));
     }
     Ok(())
+}
+
+pub(super) fn escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&#34;")
+        .replace('\'', "&#39;")
 }
 
 #[derive(Deserialize)]

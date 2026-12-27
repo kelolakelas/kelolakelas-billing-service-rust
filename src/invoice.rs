@@ -1,6 +1,7 @@
 mod callback;
 mod checkout;
 mod provider;
+mod workers;
 use crate::{Error, Result, Service, json_response, operator, success, transactions};
 use axum::{
     Json, Router,
@@ -14,6 +15,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, QueryBuilder, Row};
 use std::sync::Arc;
 use uuid::Uuid;
+pub use workers::Workers;
 
 const FAILED: Error = Error(
     StatusCode::INTERNAL_SERVER_ERROR,
@@ -49,9 +51,12 @@ fn failure(error: Error) -> Response {
     json_response(error.0, body)
 }
 
-pub fn routes() -> std::result::Result<Router<Service>, &'static str> {
+pub(super) fn application(
+    service: Service,
+) -> std::result::Result<(Router, Workers), &'static str> {
     let provider = Arc::new(provider::Settings::load()?);
-    Ok(Router::new()
+    let workers = Workers::new(service.clone(), provider.clone());
+    let app = Router::new()
         .route("/api/v1/billing/webhooks/duitku", post(callback::webhook))
         .nest(
             "/internal/billing",
@@ -62,7 +67,11 @@ pub fn routes() -> std::result::Result<Router<Service>, &'static str> {
                 .route("/vouchers/preview", post(preview))
                 .route("/private-request-invoice", post(proof)),
         )
-        .layer(Extension(provider)))
+        .layer(Extension(provider))
+        .merge(crate::read_routes())
+        .merge(crate::finance::routes())
+        .with_state(service);
+    Ok((app, workers))
 }
 
 #[derive(Deserialize)]
