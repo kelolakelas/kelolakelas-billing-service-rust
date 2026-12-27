@@ -186,7 +186,7 @@ async fn process(
     tx.commit().await.map_err(|_| PROCESS)?;
     notify(service, settings, &row, outcome).await;
     if activate {
-        reconcile(service, settings, id, enrollment, subscription, headers)
+        reconcile(service, settings, Some(id), headers)
             .await
             .map_err(|_| PROCESS)?;
     }
@@ -237,23 +237,37 @@ async fn credit(conn: &mut PgConnection, row: &PgRow, callback: &Callback) -> sq
     Ok(())
 }
 
-async fn reconcile(
+pub(super) async fn reconcile(
     service: &Service,
     settings: &provider::Settings,
-    id: Uuid,
-    enrollment: Uuid,
-    subscription: Option<Uuid>,
+    target: Option<Uuid>,
     headers: &HeaderMap,
-) -> sqlx::Result<()> {
+) -> sqlx::Result<bool> {
     let claim=sqlx::query("UPDATE payment_reconciliations SET status='processing',attempt_count=attempt_count+1,
-        last_attempt_at=now(),updated_at=now() WHERE id IN (SELECT id FROM payment_reconciliations
-        WHERE transaction_id=$1 AND kind='activation' AND ((status='pending' AND (next_attempt_at IS NULL OR next_attempt_at<=now()))
-        OR (status='processing' AND last_attempt_at<now()-interval '5 minutes')) FOR UPDATE SKIP LOCKED)
-        RETURNING attempt_count,last_attempt_at").bind(id).fetch_optional(&service.db).await?;
-    let Some(claim) = claim else { return Ok(()) };
+        last_attempt_at=clock_timestamp(),updated_at=now() WHERE id IN (SELECT id FROM payment_reconciliations
+        WHERE ($1::uuid IS NULL OR (transaction_id=$1 AND kind='activation'))
+        AND ((status='pending' AND (next_attempt_at IS NULL OR next_attempt_at<=now()))
+        OR (status='processing' AND last_attempt_at<now()-interval '5 minutes'))
+        ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED)
+        RETURNING transaction_id,enrollment_id,kind,attempt_count,last_attempt_at")
+        .bind(target).fetch_optional(&service.db).await?;
+    let Some(claim) = claim else { return Ok(false) };
+    let id: Uuid = claim.get("transaction_id");
+    let enrollment: Uuid = claim.get("enrollment_id");
+    let kind: &str = claim.get("kind");
     let attempt: i32 = claim.get("attempt_count");
     let started: PrimitiveDateTime = claim.get("last_attempt_at");
     let mut tx = service.db.begin().await?;
+    let subscription = if kind == "activation" {
+        sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT subscription_id FROM transactions WHERE id=$1 AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        None
+    };
     let cancelled = if let Some(sub) = subscription {
         sqlx::query_scalar::<_, String>("SELECT status FROM subscriptions WHERE id=$1 FOR UPDATE")
             .bind(sub)
@@ -263,16 +277,35 @@ async fn reconcile(
     } else {
         false
     };
-    let refunded =
-        sqlx::query_scalar::<_, String>("SELECT status FROM transactions WHERE id=$1 FOR UPDATE")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?
+    let refunded = kind == "activation"
+        && sqlx::query_scalar::<_, String>(
+            "SELECT status FROM transactions WHERE id=$1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?
             == "refunded";
+    let current = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM payment_reconciliations
+        WHERE transaction_id=$1 AND kind=$2 AND last_attempt_at=$3 AND status='processing')",
+    )
+    .bind(id)
+    .bind(kind)
+    .bind(started)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !current {
+        return Ok(true);
+    }
     let error = if cancelled || refunded {
         None
     } else {
-        activate(service, settings, enrollment, headers).await
+        let action = if kind == "activation" {
+            "activate"
+        } else {
+            "release"
+        };
+        academic(service, settings, enrollment, action, headers).await
     };
     let terminal =
         i64::from(attempt) >= provider::number("PAYMENT_RECONCILIATION_MAX_ATTEMPTS", 10);
@@ -291,7 +324,7 @@ async fn reconcile(
     sqlx::query(
         "UPDATE payment_reconciliations SET status=$2,last_error=$3,updated_at=now(),
         completed_at=CASE WHEN $3::text IS NULL THEN now() ELSE completed_at END,
-        next_attempt_at=now()+make_interval(mins=>$4) WHERE transaction_id=$1 AND kind='activation'
+        next_attempt_at=now()+make_interval(mins=>$4) WHERE transaction_id=$1 AND kind=$6
         AND last_attempt_at=$5 AND status='processing'",
     )
     .bind(id)
@@ -299,20 +332,23 @@ async fn reconcile(
     .bind(error)
     .bind(delay)
     .bind(started)
+    .bind(kind)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await
+    tx.commit().await?;
+    Ok(true)
 }
 
-async fn activate(
+pub(super) async fn academic(
     service: &Service,
     settings: &provider::Settings,
     enrollment: Uuid,
+    action: &str,
     headers: &HeaderMap,
 ) -> Option<String> {
     let base = provider::value("ACADEMIC_SERVICE_URL", "http://localhost:8081");
     let url = format!(
-        "{}/internal/enrollments/{enrollment}/activate",
+        "{}/internal/enrollments/{enrollment}/{action}",
         base.trim_end_matches('/')
     );
     let mut request = settings
@@ -369,13 +405,7 @@ async fn notify(service: &Service, settings: &provider::Settings, row: &PgRow, s
     else {
         return;
     };
-    let escape = |s: &str| {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&#34;")
-            .replace('\'', "&#39;")
-    };
+    let escape = provider::escape;
     let class: String = row.get("class_name");
     let class = if class.is_empty() {
         "kelas Anda".into()

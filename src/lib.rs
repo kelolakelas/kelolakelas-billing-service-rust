@@ -2,6 +2,7 @@
 mod auth;
 mod finance;
 mod invoice;
+pub use invoice::Workers;
 mod operator;
 mod query;
 mod transactions;
@@ -82,20 +83,27 @@ pub fn invoice_router(
     timeout: Duration,
     credential: String,
 ) -> std::result::Result<Router, &'static str> {
+    invoice_application(db, secret, identity, timeout, credential).map(|(app, _)| app)
+}
+
+/// The server owns the worker lifetime. Library routers never spawn tasks.
+pub fn invoice_application(
+    db: PgPool,
+    secret: String,
+    identity: Endpoint,
+    timeout: Duration,
+    credential: String,
+) -> std::result::Result<(Router, Workers), &'static str> {
     if credential.is_empty() {
         return Err("INTERNAL_SERVICE_CREDENTIAL is required");
     }
-    let service = Service {
+    invoice::application(Service {
         db,
         secret: secret.into_bytes().into(),
         internal: credential.into_bytes().into(),
         identity: identity.connect_lazy(),
         timeout,
-    };
-    Ok(read_routes()
-        .merge(invoice::routes()?)
-        .merge(finance::routes())
-        .with_state(service))
+    })
 }
 
 fn read_routes() -> Router<Service> {

@@ -62,11 +62,22 @@ async fn main() -> Result<(), &'static str> {
         .unwrap_or(3000);
     let credential = value("INTERNAL_SERVICE_CREDENTIAL", "");
     let timeout = Duration::from_millis(timeout);
-    let app = if invoices {
-        kelolakelas_billing_service_rust::invoice_router(db, secret, identity, timeout, credential)?
-    } else {
-        kelolakelas_billing_service_rust::router_with_credential(
+    let enabled = match value("BILLING_WORKERS_ENABLED", "false").as_str() {
+        "true" if invoices => true,
+        "false" => false,
+        _ => return Err("BILLING_WORKERS_ENABLED requires writable invoice profile"),
+    };
+    let (app, workers) = if invoices {
+        let (app, workers) = kelolakelas_billing_service_rust::invoice_application(
             db, secret, identity, timeout, credential,
+        )?;
+        (app, enabled.then_some(workers))
+    } else {
+        (
+            kelolakelas_billing_service_rust::router_with_credential(
+                db, secret, identity, timeout, credential,
+            ),
+            None,
         )
     };
     let port = value("PORT", "8082")
@@ -77,10 +88,24 @@ async fn main() -> Result<(), &'static str> {
         .map_err(|_| "bind failed")?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| "signal setup failed")?;
-    axum::serve(listener, app)
+    let (stop, signal) = tokio::sync::watch::channel(false);
+    let tasks = workers.map(|workers| workers.start(signal)).transpose()?;
+    let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+            let _ = stop.send(true);
         })
         .await
-        .map_err(|_| "HTTP server failed")
+        .map_err(|_| "HTTP server failed");
+    if let Some(mut tasks) = tasks {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(job) = tasks.join_next().await {
+                job.map_err(|_| "worker failed")?;
+            }
+            Ok::<(), &'static str>(())
+        })
+        .await
+        .map_err(|_| "worker drain timed out")??;
+    }
+    result
 }
