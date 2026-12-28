@@ -106,8 +106,36 @@ pub fn invoice_application(
     })
 }
 
+async fn health() -> Json<Value> {
+    Json(json!({"status": "healthy", "service": "billing-service"}))
+}
+
+async fn ready(State(service): State<Service>) -> (StatusCode, Json<Value>) {
+    let available = tokio::time::timeout(
+        Duration::from_secs(1),
+        sqlx::query("SELECT 1").execute(&service.db),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok());
+    let (code, status) = if available {
+        (StatusCode::OK, "healthy")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    };
+    (
+        code,
+        Json(json!({
+            "status": status,
+            "service": "billing-service",
+            "components": {"database": status}
+        })),
+    )
+}
+
 fn read_routes() -> Router<Service> {
     Router::new()
+        .route("/health", get(health))
+        .route("/ready", get(ready))
         .nest(
             "/api/v1/billing",
             Router::new()
