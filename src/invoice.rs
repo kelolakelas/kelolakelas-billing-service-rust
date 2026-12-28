@@ -266,7 +266,8 @@ async fn cancel(
     let row=sqlx::query("SELECT id,status FROM transactions WHERE enrollment_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC,id LIMIT 1 FOR UPDATE")
         .bind(id).fetch_optional(&mut *tx).await.map_err(|_|error)?.ok_or(Error(StatusCode::NOT_FOUND,"Transaction not found"))?;
     let id = row.get::<Uuid, _>("id");
-    match row.get::<String, _>("status").as_str() {
+    let status = row.get::<String, _>("status");
+    match status.as_str() {
         "cancelled" => (),
         "creating" | "pending" | "expired" | "failed" => {
             sqlx::query("UPDATE transactions SET status='cancelled',updated_at=now() WHERE id=$1")
@@ -288,7 +289,13 @@ async fn cancel(
     let mut query = QueryBuilder::new(transactions::SELECT);
     query.push(" WHERE t.id=").push_bind(id);
     let row = query.build().fetch_one(&mut *tx).await.map_err(|_| error)?;
-    let result = transactions::response(row).map_err(|_| error)?;
+    let mut result = transactions::response(row).map_err(|_| error)?;
+    // Go's already-cancelled branch returns the enrollment lookup without
+    // the reconciliation join used by the first cancellation.
+    if status == "cancelled" {
+        let object = result.as_object_mut().expect("transaction response object");
+        object.retain(|key, _| !key.starts_with("reconciliation_"));
+    }
     tx.commit().await.map_err(|_| error)?;
     Ok(success("Transaction cancelled successfully", result))
 }
