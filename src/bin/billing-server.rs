@@ -8,6 +8,17 @@ fn value(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.into())
 }
 
+fn parse_max_connections(raw: Option<&str>, default: u32) -> Result<u32, &'static str> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(default),
+        Some(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n >= 1)
+            .ok_or("invalid DB_MAX_CONNECTIONS"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), &'static str> {
     let secret = value("JWT_SECRET", "");
@@ -39,8 +50,10 @@ async fn main() -> Result<(), &'static str> {
         "false" => false,
         _ => return Err("invalid BILLING_INVOICE_ENABLED"),
     };
+    let db_max_connections =
+        parse_max_connections(env::var("DB_MAX_CONNECTIONS").ok().as_deref(), 100)?;
     let db = PgPoolOptions::new()
-        .max_connections(100)
+        .max_connections(db_max_connections)
         .connect_with(options.options([
             ("timezone", "UTC"),
             (
@@ -108,4 +121,19 @@ async fn main() -> Result<(), &'static str> {
         .map_err(|_| "worker drain timed out")??;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_max_connections;
+
+    #[test]
+    fn max_connections_parsing() {
+        assert_eq!(parse_max_connections(None, 100), Ok(100));
+        assert_eq!(parse_max_connections(Some(""), 100), Ok(100));
+        assert_eq!(parse_max_connections(Some("10"), 100), Ok(10));
+        assert!(parse_max_connections(Some("0"), 100).is_err());
+        assert!(parse_max_connections(Some("-1"), 100).is_err());
+        assert!(parse_max_connections(Some("abc"), 100).is_err());
+    }
 }
