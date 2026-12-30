@@ -295,16 +295,26 @@ async fn platform(
     ))
 }
 
+fn credential_matches(expected: &[u8], provided: &[u8]) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, expected);
+    let tag = ring::hmac::sign(&key, expected);
+    ring::hmac::verify(&key, provided, tag.as_ref()).is_ok()
+}
+
 pub(crate) fn internal(service: &Service, headers: &HeaderMap) -> Result<()> {
     let credential = headers
         .get("x-internal-service-credential")
         .map(|v| v.as_bytes())
         .unwrap_or_default();
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &service.internal);
-    let expected = ring::hmac::sign(&key, &service.internal);
-    if service.internal.is_empty()
-        || ring::hmac::verify(&key, credential, expected.as_ref()).is_err()
-    {
+    let ok = credential_matches(&service.internal, credential)
+        || service
+            .internal_previous
+            .as_deref()
+            .is_some_and(|prev| credential_matches(prev, credential));
+    if !ok {
         return Err(Error(
             StatusCode::UNAUTHORIZED,
             "Invalid internal service credential",

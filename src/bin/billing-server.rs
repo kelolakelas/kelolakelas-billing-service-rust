@@ -25,6 +25,10 @@ async fn main() -> Result<(), &'static str> {
     if secret.is_empty() {
         return Err("JWT_SECRET is required");
     }
+    let secret_previous = {
+        let prev = value("JWT_SECRET_PREVIOUS", "");
+        (!prev.trim().is_empty()).then(|| prev.trim().to_owned())
+    };
     let raw = value("DATABASE_URL", "");
     let options = if raw.is_empty() {
         PgConnectOptions::new()
@@ -74,6 +78,10 @@ async fn main() -> Result<(), &'static str> {
         .filter(|n| *n > 0)
         .unwrap_or(3000);
     let credential = value("INTERNAL_SERVICE_CREDENTIAL", "");
+    let credential_previous = {
+        let prev = value("INTERNAL_SERVICE_CREDENTIAL_PREVIOUS", "");
+        (!prev.trim().is_empty()).then(|| prev.trim().to_owned())
+    };
     let timeout = Duration::from_millis(timeout);
     let enabled = match value("BILLING_WORKERS_ENABLED", "false").as_str() {
         "true" if invoices => true,
@@ -81,14 +89,26 @@ async fn main() -> Result<(), &'static str> {
         _ => return Err("BILLING_WORKERS_ENABLED requires writable invoice profile"),
     };
     let (app, workers) = if invoices {
-        let (app, workers) = kelolakelas_billing_service_rust::invoice_application(
-            db, secret, identity, timeout, credential,
+        let (app, workers) = kelolakelas_billing_service_rust::invoice_application_with_previous(
+            db,
+            secret,
+            secret_previous,
+            identity,
+            timeout,
+            credential,
+            credential_previous,
         )?;
         (app, enabled.then_some(workers))
     } else {
         (
-            kelolakelas_billing_service_rust::router_with_credential(
-                db, secret, identity, timeout, credential,
+            kelolakelas_billing_service_rust::router_with_previous(
+                db,
+                secret,
+                secret_previous,
+                identity,
+                timeout,
+                credential,
+                credential_previous,
             ),
             None,
         )

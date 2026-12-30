@@ -66,7 +66,15 @@ pub(super) fn authenticated(service: &Service, headers: &HeaderMap) -> Result<Cl
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
         .ok_or(Error(StatusCode::UNAUTHORIZED, "Authorization required"))?
         .1;
-    parse(token, &service.secret).ok_or(Error(StatusCode::UNAUTHORIZED, "Invalid or expired token"))
+    parse(token, &service.secret)
+        .or_else(|| {
+            service
+                .secret_previous
+                .as_deref()
+                .filter(|prev| !prev.is_empty() && *prev != service.secret.as_ref())
+                .and_then(|prev| parse(token, prev))
+        })
+        .ok_or(Error(StatusCode::UNAUTHORIZED, "Invalid or expired token"))
 }
 
 pub async fn authorize(
