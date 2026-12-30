@@ -223,3 +223,140 @@ async fn check(
         _ => Ok(false),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use std::sync::Arc;
+    use tonic::transport::Endpoint;
+
+    fn mint_hs256(secret: &[u8], payload: &serde_json::Value) -> String {
+        mint_hmac("HS256", ring::hmac::HMAC_SHA256, secret, payload)
+    }
+
+    fn mint_hmac(
+        alg_name: &str,
+        alg: ring::hmac::Algorithm,
+        secret: &[u8],
+        payload: &serde_json::Value,
+    ) -> String {
+        let header = URL_SAFE_NO_PAD.encode(format!(r#"{{"alg":"{alg_name}","typ":"JWT"}}"#));
+        let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).unwrap());
+        let signing = format!("{header}.{body}");
+        let sig = ring::hmac::sign(&ring::hmac::Key::new(alg, secret), signing.as_bytes());
+        format!("{signing}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
+    }
+
+    fn test_service(secret: &str, previous: Option<&str>) -> Service {
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://keltest@127.0.0.1:55493/kel_billing_test")
+            .unwrap();
+        Service {
+            db,
+            internal: Arc::from(b"internal-primary".as_slice()),
+            internal_previous: Some(Arc::from(b"internal-previous".as_slice())),
+            secret: Arc::from(secret.as_bytes()),
+            secret_previous: previous.map(|s| Arc::from(s.as_bytes())),
+            identity: Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
+            timeout: std::time::Duration::from_secs(1),
+        }
+    }
+
+    #[test]
+    fn parse_validates_signature_algorithms_and_time_claims() {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let uid = Uuid::new_v4().to_string();
+        let tid = Uuid::new_v4().to_string();
+        let tok256 = mint_hs256(
+            b"secret-a",
+            &serde_json::json!({"user_id": uid, "tenant_id": tid, "exp": now + 60, "nbf": now - 10}),
+        );
+        let parsed = parse(&tok256, b"secret-a").expect("valid HS256 token");
+        assert_eq!(parsed.user_id, uid);
+        assert_eq!(parsed.tenant_id, tid);
+
+        let tok384 = mint_hmac(
+            "HS384",
+            ring::hmac::HMAC_SHA384,
+            b"secret-a",
+            &serde_json::json!({"user_id": uid, "exp": now + 60}),
+        );
+        assert!(parse(&tok384, b"secret-a").is_some());
+
+        let tok512 = mint_hmac(
+            "HS512",
+            ring::hmac::HMAC_SHA512,
+            b"secret-a",
+            &serde_json::json!({"user_id": uid, "exp": now + 60}),
+        );
+        assert!(parse(&tok512, b"secret-a").is_some());
+
+        // Unsupported alg, empty secret, tampered secret, expired, and not-yet-valid.
+        let tok_none = mint_hmac(
+            "none",
+            ring::hmac::HMAC_SHA256,
+            b"secret-a",
+            &serde_json::json!({"user_id": uid, "exp": now + 60}),
+        );
+        assert!(parse(&tok_none, b"secret-a").is_none());
+        assert!(parse(&tok256, b"").is_none());
+        assert!(parse(&tok256, b"wrong-secret").is_none());
+
+        let expired = mint_hs256(
+            b"secret-a",
+            &serde_json::json!({"user_id": uid, "exp": now}),
+        );
+        assert!(parse(&expired, b"secret-a").is_none());
+
+        let future = mint_hs256(
+            b"secret-a",
+            &serde_json::json!({"user_id": uid, "nbf": now + 30}),
+        );
+        assert!(parse(&future, b"secret-a").is_none());
+    }
+
+    #[tokio::test]
+    async fn authenticated_supports_dual_key_rotation_and_rejects_bad_headers() {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let service = test_service("primary-secret", Some("previous-secret"));
+
+        let missing = HeaderMap::new();
+        assert!(authenticated(&service, &missing).is_err());
+
+        let mut basic = HeaderMap::new();
+        basic.insert(AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+        assert!(authenticated(&service, &basic).is_err());
+
+        let primary_tok = mint_hs256(
+            b"primary-secret",
+            &serde_json::json!({"user_id": Uuid::new_v4().to_string(), "exp": now + 60}),
+        );
+        let mut h = HeaderMap::new();
+        h.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("bearer {primary_tok}")).unwrap(),
+        );
+        assert!(authenticated(&service, &h).is_ok());
+
+        let prev_tok = mint_hs256(
+            b"previous-secret",
+            &serde_json::json!({"user_id": Uuid::new_v4().to_string(), "exp": now + 60}),
+        );
+        h.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {prev_tok}")).unwrap(),
+        );
+        assert!(authenticated(&service, &h).is_ok());
+
+        let other_tok = mint_hs256(
+            b"unknown-secret",
+            &serde_json::json!({"user_id": Uuid::new_v4().to_string(), "exp": now + 60}),
+        );
+        h.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {other_tok}")).unwrap(),
+        );
+        assert!(authenticated(&service, &h).is_err());
+    }
+}

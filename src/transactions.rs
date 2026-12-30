@@ -341,7 +341,18 @@ mod tests {
     fn csv_escaping() {
         assert_eq!(cell("=a,\"b\""), "\"'=a,\"\"b\"\"\"");
         assert_eq!(cell("-42"), "'-42");
+        assert_eq!(cell("+cmd"), "'+cmd");
+        assert_eq!(cell("@SUM(1)"), "'@SUM(1)");
         assert_eq!(cell(" a"), "\" a\"");
+        assert_eq!(cell("\\."), "\"\\.\"");
+        assert_eq!(cell("line1\nline2"), "\"line1\nline2\"");
+        assert_eq!(cell("normal"), "normal");
         assert_eq!(cell(""), "");
+    }
+
+    #[test]
+    fn timestamp_formats_utc_rfc3339() {
+        let dt = time::macros::datetime!(2026-05-01 08:30:45);
+        assert_eq!(timestamp(dt), "2026-05-01T08:30:45Z");
     }
 }
