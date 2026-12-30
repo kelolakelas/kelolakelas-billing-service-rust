@@ -128,7 +128,7 @@ async fn process(
             .await
             .map_err(|_| PROCESS)?;
     }
-    let row=sqlx::query("SELECT id,status,merchant_order_id,subscription_id,enrollment_id,tenant_id,
+    let row=sqlx::query("SELECT id,status,merchant_order_id,subscription_id,enrollment_id,tenant_id,parent_id,
         billing_period_start, gross_amount,net_amount,is_sandbox,payment_intent_id,billing_email,class_name,checkout_session_url
         FROM transactions WHERE id=$1 AND deleted_at IS NULL FOR UPDATE")
         .bind(id).fetch_optional(&mut *tx).await.map_err(|_|PROCESS)?.ok_or(MISSING)?;
@@ -185,6 +185,32 @@ async fn process(
     }
     tx.commit().await.map_err(|_| PROCESS)?;
     notify(service, settings, &row, outcome).await;
+    if matches!(outcome, "paid" | "failed") {
+        let (kind, msg, key) = if outcome == "paid" {
+            (
+                "billing_paid",
+                "Pembayaran kelas Anda telah berhasil dikonfirmasi.",
+                format!("billing:paid:{id}"),
+            )
+        } else {
+            (
+                "billing_failed",
+                "Pembayaran kelas gagal diproses. Silakan coba kembali.",
+                format!("billing:failed:{id}"),
+            )
+        };
+        let _ = settings
+            .notify_chat(
+                row.get("tenant_id"),
+                row.get("parent_id"),
+                kind,
+                msg,
+                &key,
+                (!enrollment.is_nil()).then_some(enrollment),
+                id,
+            )
+            .await;
+    }
     if activate {
         reconcile(service, settings, Some(id), headers)
             .await
