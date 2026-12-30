@@ -36,6 +36,9 @@ pub(super) struct Settings {
     from: String,
     resend_key: String,
     email: reqwest::Client,
+    chat_url: String,
+    internal_credential: String,
+    chat_http: reqwest::Client,
 }
 impl Settings {
     fn sign(&self, fields: &str) -> String {
@@ -79,6 +82,50 @@ impl Settings {
             .send()
             .await
             .is_ok_and(|r| r.status().is_success())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn notify_chat(
+        &self,
+        tenant_id: Uuid,
+        parent_id: Uuid,
+        kind: &str,
+        body: &str,
+        idempotency_key: &str,
+        enrollment_id: Option<Uuid>,
+        transaction_id: Uuid,
+    ) -> bool {
+        if self.chat_url.is_empty()
+            || self.internal_credential.is_empty()
+            || tenant_id.is_nil()
+            || parent_id.is_nil()
+            || transaction_id.is_nil()
+        {
+            return false;
+        }
+        let mut payload = json!({
+            "tenant_id": tenant_id,
+            "parent_user_id": parent_id,
+            "body": body,
+            "idempotency_key": idempotency_key,
+            "kind": kind,
+            "transaction_id": transaction_id,
+        });
+        if let Some(eid) = enrollment_id.filter(|id| !id.is_nil()) {
+            payload["enrollment_id"] = json!(eid);
+        }
+        let ok = self
+            .chat_http
+            .post(format!("{}/internal/notifications", self.chat_url))
+            .header("x-internal-service-credential", &self.internal_credential)
+            .json(&payload)
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        if !ok {
+            eprintln!("billing chat_notify_failed kind={kind}");
+        }
+        ok
     }
 
     pub fn load() -> std::result::Result<Self, &'static str> {
@@ -129,6 +176,16 @@ impl Settings {
             from: value("RESEND_FROM_EMAIL", ""),
             resend_key: value("RESEND_API_KEY", ""),
             email: client("RESEND_HTTP_TIMEOUT_SECONDS")?,
+            chat_url: value("CHAT_SERVICE_URL", "")
+                .trim()
+                .trim_end_matches('/')
+                .into(),
+            internal_credential: value("INTERNAL_SERVICE_CREDENTIAL", "").trim().into(),
+            chat_http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| "HTTP client unavailable")?,
         })
     }
 }
@@ -362,4 +419,127 @@ pub(super) struct Confirmation {
     pub reference: String,
     pub amount: String,
     pub status_code: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, extract::State, routing::post};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    fn test_settings(chat_url: String, cred: String) -> Settings {
+        Settings {
+            base: "https://sandbox.duitku.com/webapi/api/merchant".into(),
+            merchant: String::new(),
+            key: String::new(),
+            callback: String::new(),
+            return_url: String::new(),
+            days: 14,
+            lease: 10,
+            http: reqwest::Client::new(),
+            academic: reqwest::Client::new(),
+            resend: "https://api.resend.com".into(),
+            from: String::new(),
+            resend_key: String::new(),
+            email: reqwest::Client::new(),
+            chat_url,
+            internal_credential: cred,
+            chat_http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn notify_chat_sends_credential_and_fails_gracefully() {
+        type Captured = Arc<Mutex<Option<(String, serde_json::Value)>>>;
+        let captured: Captured = Arc::new(Mutex::new(None));
+        let cap = captured.clone();
+        let app = Router::new()
+            .route(
+                "/internal/notifications",
+                post(
+                    |State(cap): State<Captured>,
+                     headers: HeaderMap,
+                     Json(body): Json<serde_json::Value>| async move {
+                        let cred = headers
+                            .get("x-internal-service-credential")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        *cap.lock().await = Some((cred, body));
+                        StatusCode::CREATED
+                    },
+                ),
+            )
+            .with_state(cap);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let tenant_id = Uuid::new_v4();
+        let parent_id = Uuid::new_v4();
+        let enrollment_id = Uuid::new_v4();
+        let tx_id = Uuid::new_v4();
+
+        let ok_settings = test_settings(format!("http://{addr}"), "test-internal-cred".into());
+        assert!(
+            ok_settings
+                .notify_chat(
+                    tenant_id,
+                    parent_id,
+                    "billing_paid",
+                    "Pembayaran berhasil",
+                    "billing:paid:test",
+                    Some(enrollment_id),
+                    tx_id,
+                )
+                .await
+        );
+        let (cred, body) = captured.lock().await.clone().unwrap();
+        assert_eq!(cred, "test-internal-cred");
+        assert_eq!(body["tenant_id"], tenant_id.to_string());
+        assert_eq!(body["parent_user_id"], parent_id.to_string());
+        assert_eq!(body["kind"], "billing_paid");
+        assert_eq!(body["enrollment_id"], enrollment_id.to_string());
+        assert_eq!(body["transaction_id"], tx_id.to_string());
+        assert_eq!(body["idempotency_key"], "billing:paid:test");
+
+        // No-op when unconfigured.
+        let disabled = test_settings(String::new(), "test-internal-cred".into());
+        assert!(
+            !disabled
+                .notify_chat(
+                    tenant_id,
+                    parent_id,
+                    "billing_paid",
+                    "Pembayaran berhasil",
+                    "billing:paid:noop",
+                    None,
+                    tx_id,
+                )
+                .await
+        );
+
+        server.abort();
+
+        // Graceful failure when Chat service is unreachable.
+        let dead = test_settings(format!("http://{addr}"), "test-internal-cred".into());
+        assert!(
+            !dead
+                .notify_chat(
+                    tenant_id,
+                    parent_id,
+                    "billing_expired",
+                    "Kedaluwarsa",
+                    "billing:expired:dead",
+                    None,
+                    tx_id,
+                )
+                .await
+        );
+    }
 }

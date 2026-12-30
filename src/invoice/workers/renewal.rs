@@ -32,7 +32,7 @@ impl Workers {
     async fn renew(&self, id: Uuid, grace: i64) -> sqlx::Result<()> {
         let mut tx = self.service.db.begin().await?;
         let sub = sqlx::query(
-            "SELECT enrollment_id,next_billing_date,billing_email,class_name,parent_name,
+            "SELECT enrollment_id,tenant_id,parent_id,next_billing_date,billing_email,class_name,parent_name,
             now()>next_billing_date+$2::int AS overdue FROM subscriptions
             WHERE id=$1 AND status='active' AND next_billing_date<=current_date+$2::int FOR UPDATE",
         )
@@ -106,8 +106,12 @@ impl Workers {
                 issued.payment_url
             }
         };
+        let is_first = invoice.get::<bool, _>("first_link");
+        let tenant_id: Uuid = sub.get("tenant_id");
+        let parent_id: Uuid = sub.get("parent_id");
+        let enrollment_id: Uuid = sub.get("enrollment_id");
         if !email.is_empty() && self.settings.configured_email() {
-            let first = invoice.get::<bool, _>("first_link");
+            let first = is_first;
             let claimed = if first {
                 sqlx::query(
                     "UPDATE transactions SET payment_link_sent_at=now(),updated_at=now()
@@ -140,7 +144,23 @@ impl Workers {
                 }
             }
         }
-        tx.commit().await
+        tx.commit().await?;
+        if is_first {
+            let key = format!("billing:renewal:{invoice_id}");
+            let _ = self
+                .settings
+                .notify_chat(
+                    tenant_id,
+                    parent_id,
+                    "billing_renewal",
+                    "Tagihan perpanjangan kelas Anda sudah tersedia.",
+                    &key,
+                    (!enrollment_id.is_nil()).then_some(enrollment_id),
+                    invoice_id,
+                )
+                .await;
+        }
+        Ok(())
     }
 
     async fn create_period(
