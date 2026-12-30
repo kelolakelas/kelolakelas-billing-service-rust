@@ -64,6 +64,7 @@ pub(super) fn application(
                 .route("/reconciliations/requeue", post(callback::requeue))
                 .route("/transactions", post(generate))
                 .route("/transactions/cancel", post(cancel))
+                .route("/transactions/instructions", post(instructions))
                 .route("/vouchers/preview", post(preview))
                 .route("/private-request-invoice", post(proof)),
         )
@@ -229,6 +230,78 @@ async fn proof(
                 Ok(None) => json_response(
                     StatusCode::NOT_FOUND,
                     json!({"status":"error","message":"Private invoice not found"}),
+                ),
+                Err(_) => json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"status":"error","message":"Invoice unavailable"}),
+                ),
+            }
+        }
+    };
+    Ok(([("cache-control", "no-store")], reply).into_response())
+}
+
+async fn instructions(
+    State(service): State<Service>,
+    headers: HeaderMap,
+    payload: std::result::Result<Json<Proof>, JsonRejection>,
+) -> Result<Response> {
+    operator::internal(&service, &headers)?;
+    let input = payload.ok().map(|p| p.0).filter(|p| {
+        ![
+            p.transaction_id,
+            p.enrollment_id,
+            p.tenant_id,
+            p.parent_id,
+            p.student_id,
+        ]
+        .iter()
+        .any(Uuid::is_nil)
+    });
+    let reply = match input {
+        None => json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"status":"error","message":"Complete transaction instruction scope required"}),
+        ),
+        Some(p) => {
+            let row = sqlx::query(
+                "SELECT status,payment_method,va_number,qr_string,app_url,invoice_expires_at
+                FROM transactions
+                WHERE id=$1 AND enrollment_id=$2 AND tenant_id=$3 AND parent_id=$4 AND student_id=$5
+                AND deleted_at IS NULL",
+            )
+            .bind(p.transaction_id)
+            .bind(p.enrollment_id)
+            .bind(p.tenant_id)
+            .bind(p.parent_id)
+            .bind(p.student_id)
+            .fetch_optional(&service.db)
+            .await;
+            match row {
+                Ok(Some(row)) => {
+                    let status = row.get::<String, _>("status");
+                    let expires =
+                        row.get::<Option<time::PrimitiveDateTime>, _>("invoice_expires_at");
+                    let payable = status == "pending"
+                        && expires.is_none_or(|e| e.assume_utc() > time::OffsetDateTime::now_utc());
+                    let mut data = json!({});
+                    if payable {
+                        for key in ["payment_method", "va_number", "qr_string", "app_url"] {
+                            if let Some(value) =
+                                row.get::<Option<String>, _>(key).filter(|s| !s.is_empty())
+                            {
+                                data[key] = json!(value);
+                            }
+                        }
+                        if let Some(expires_at) = expires {
+                            data["expires_at"] = json!(transactions::timestamp(expires_at));
+                        }
+                    }
+                    json_response(StatusCode::OK, json!({"status":"success","data":data}))
+                }
+                Ok(None) => json_response(
+                    StatusCode::NOT_FOUND,
+                    json!({"status":"error","message":"Transaction not found"}),
                 ),
                 Err(_) => json_response(
                     StatusCode::SERVICE_UNAVAILABLE,
