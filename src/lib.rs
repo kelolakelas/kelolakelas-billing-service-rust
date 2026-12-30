@@ -51,7 +51,9 @@ fn success(message: &str, data: Value) -> Response {
 struct Service {
     db: PgPool,
     internal: Arc<[u8]>,
+    internal_previous: Option<Arc<[u8]>>,
     secret: Arc<[u8]>,
+    secret_previous: Option<Arc<[u8]>>,
     identity: Channel,
     timeout: Duration,
 }
@@ -66,10 +68,30 @@ pub fn router_with_credential(
     timeout: Duration,
     credential: String,
 ) -> Router {
+    router_with_previous(db, secret, None, identity, timeout, credential, None)
+}
+
+pub fn router_with_previous(
+    db: PgPool,
+    secret: String,
+    secret_previous: Option<String>,
+    identity: Endpoint,
+    timeout: Duration,
+    credential: String,
+    credential_previous: Option<String>,
+) -> Router {
     let service = Service {
         internal: Arc::from(credential.into_bytes()),
+        internal_previous: credential_previous
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(|s| Arc::from(s.into_bytes())),
         db,
         secret: Arc::from(secret.into_bytes()),
+        secret_previous: secret_previous
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(|s| Arc::from(s.into_bytes())),
         identity: identity.connect_lazy(),
         timeout,
     };
@@ -94,13 +116,34 @@ pub fn invoice_application(
     timeout: Duration,
     credential: String,
 ) -> std::result::Result<(Router, Workers), &'static str> {
+    invoice_application_with_previous(db, secret, None, identity, timeout, credential, None)
+}
+
+/// The server owns the worker lifetime. Library routers never spawn tasks.
+pub fn invoice_application_with_previous(
+    db: PgPool,
+    secret: String,
+    secret_previous: Option<String>,
+    identity: Endpoint,
+    timeout: Duration,
+    credential: String,
+    credential_previous: Option<String>,
+) -> std::result::Result<(Router, Workers), &'static str> {
     if credential.is_empty() {
         return Err("INTERNAL_SERVICE_CREDENTIAL is required");
     }
     invoice::application(Service {
         db,
         secret: secret.into_bytes().into(),
+        secret_previous: secret_previous
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(|s| Arc::from(s.into_bytes())),
         internal: credential.into_bytes().into(),
+        internal_previous: credential_previous
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(|s| Arc::from(s.into_bytes())),
         identity: identity.connect_lazy(),
         timeout,
     })
