@@ -14,8 +14,41 @@ enum Outcome {
     Claim(Claim),
 }
 
-fn reply(id: Uuid, link: &str, intent: &str, amount: i64, status: &str) -> Value {
-    json!({"transaction_id":id,"checkout_session_url":link,"payment_intent_id":intent,"gross_amount":amount,"status":status})
+struct Instructions<'a> {
+    payment_method: Option<&'a str>,
+    va_number: Option<&'a str>,
+    qr_string: Option<&'a str>,
+    app_url: Option<&'a str>,
+    expires_at: Option<String>,
+}
+
+fn reply(
+    id: Uuid,
+    link: &str,
+    intent: &str,
+    amount: i64,
+    status: &str,
+    instructions: Instructions<'_>,
+) -> Value {
+    let mut body = json!({
+        "transaction_id": id,
+        "checkout_session_url": link,
+        "payment_intent_id": intent,
+        "gross_amount": amount,
+        "status": status,
+    });
+    for (key, value) in [
+        ("payment_method", instructions.payment_method),
+        ("va_number", instructions.va_number),
+        ("qr_string", instructions.qr_string),
+        ("app_url", instructions.app_url),
+        ("expires_at", instructions.expires_at.as_deref()),
+    ] {
+        if let Some(value) = value.filter(|v| !v.is_empty()) {
+            body[key] = json!(value);
+        }
+    }
+    body
 }
 fn title(input: &Request) -> String {
     if input.title.is_empty() {
@@ -106,7 +139,7 @@ async fn acquire(
         .await
         .map_err(|_| FAILED)?;
     let row=sqlx::query("SELECT id,tenant_id,parent_id,student_id,merchant_order_id,gross_amount,status,payment_intent_id,
-        checkout_session_url,invoice_expires_at,payment_method FROM transactions WHERE enrollment_id=$1 AND deleted_at IS NULL
+        checkout_session_url,invoice_expires_at,payment_method,va_number,qr_string,app_url FROM transactions WHERE enrollment_id=$1 AND deleted_at IS NULL
         ORDER BY created_at DESC,id LIMIT 1 FOR UPDATE")
         .bind(req.enrollment_id).fetch_optional(&mut *tx).await.map_err(|_|FAILED)?;
     let (id, order, method) = if let Some(row) = row {
@@ -129,7 +162,24 @@ async fn acquire(
             let intent = row
                 .get::<Option<String>, _>("payment_intent_id")
                 .unwrap_or_default();
-            return Ok(Outcome::Existing(reply(id, &url, &intent, amount, &status)));
+            let payment_method = row.get::<Option<String>, _>("payment_method");
+            let va_number = row.get::<Option<String>, _>("va_number");
+            let qr_string = row.get::<Option<String>, _>("qr_string");
+            let app_url = row.get::<Option<String>, _>("app_url");
+            return Ok(Outcome::Existing(reply(
+                id,
+                &url,
+                &intent,
+                amount,
+                &status,
+                Instructions {
+                    payment_method: payment_method.as_deref(),
+                    va_number: va_number.as_deref(),
+                    qr_string: qr_string.as_deref(),
+                    app_url: app_url.as_deref(),
+                    expires_at: expiry.map(transactions::timestamp),
+                },
+            )));
         }
         (
             id,
@@ -201,7 +251,7 @@ pub(super) async fn issue(
         }
     };
     let mut tx = service.db.begin().await.map_err(|_| FAILED)?;
-    store_invoice(&mut tx, &claim, &invoice, settings.days).await?;
+    let expires_at = store_invoice(&mut tx, &claim, &invoice, settings.days).await?;
     sqlx::query("DELETE FROM payment_reconciliations WHERE transaction_id=$1 AND kind='release' AND status='pending'")
         .bind(claim.id).execute(&mut *tx).await.map_err(|_|FAILED)?;
     tx.commit().await.map_err(|_| FAILED)?;
@@ -212,6 +262,13 @@ pub(super) async fn issue(
         &invoice.reference,
         claim.amount,
         "pending",
+        Instructions {
+            payment_method: Some(&claim.method),
+            va_number: invoice.va_number.as_deref(),
+            qr_string: invoice.qr_string.as_deref(),
+            app_url: invoice.app_url.as_deref(),
+            expires_at: Some(transactions::timestamp(expires_at)),
+        },
     ))
 }
 
@@ -220,17 +277,98 @@ pub(super) async fn store_invoice(
     claim: &Claim,
     invoice: &provider::Invoice,
     days: i64,
-) -> Result<()> {
-    let issued=sqlx::query("UPDATE transactions SET status='pending',expired_at=NULL,invoice_expires_at=$2::timestamp+($8*interval '1 day'),
+) -> Result<PrimitiveDateTime> {
+    let expires_at = sqlx::query_scalar::<_, PrimitiveDateTime>(
+        "UPDATE transactions SET status='pending',expired_at=NULL,invoice_expires_at=$2::timestamp+($8*interval '1 day'),
         checkout_session_url=$3,payment_intent_id=$4,va_number=nullif($5,''),qr_string=nullif($6,''),app_url=nullif($7,''),
         invoice_claimed_at=NULL,invoice_failure_reason=NULL,private_payment_email_sent_at=NULL,
         private_payment_email_claimed_at=NULL,private_payment_email_failure_reason=NULL,updated_at=now()
-        WHERE id=$1 AND status='creating' AND invoice_claimed_at=$2 AND deleted_at IS NULL")
-        .bind(claim.id).bind(claim.started).bind(&invoice.payment_url).bind(&invoice.reference)
-        .bind(&invoice.va_number).bind(&invoice.qr_string).bind(&invoice.app_url).bind(days)
-        .execute(&mut *tx).await.map_err(|_|FAILED)?;
-    if issued.rows_affected() != 1 {
-        return Err(FAILED);
+        WHERE id=$1 AND status='creating' AND invoice_claimed_at=$2 AND deleted_at IS NULL
+        RETURNING invoice_expires_at",
+    )
+    .bind(claim.id)
+    .bind(claim.started)
+    .bind(&invoice.payment_url)
+    .bind(&invoice.reference)
+    .bind(&invoice.va_number)
+    .bind(&invoice.qr_string)
+    .bind(&invoice.app_url)
+    .bind(days)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| FAILED)?
+    .ok_or(FAILED)?;
+    Ok(expires_at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkout_reply_includes_additive_instructions_and_omits_empty_fields() {
+        let id = Uuid::nil();
+        let va = reply(
+            id,
+            "https://pay.example.test/va",
+            "REF-VA",
+            150_000,
+            "pending",
+            Instructions {
+                payment_method: Some("BR"),
+                va_number: Some("1234567890"),
+                qr_string: Some(""),
+                app_url: None,
+                expires_at: Some("2026-12-31T00:00:00Z".into()),
+            },
+        );
+        assert_eq!(va["transaction_id"], id.to_string());
+        assert_eq!(va["checkout_session_url"], "https://pay.example.test/va");
+        assert_eq!(va["payment_intent_id"], "REF-VA");
+        assert_eq!(va["gross_amount"], 150_000);
+        assert_eq!(va["status"], "pending");
+        assert_eq!(va["payment_method"], "BR");
+        assert_eq!(va["va_number"], "1234567890");
+        assert!(va.get("qr_string").is_none());
+        assert!(va.get("app_url").is_none());
+        assert_eq!(va["expires_at"], "2026-12-31T00:00:00Z");
+
+        let qris = reply(
+            id,
+            "https://pay.example.test/qr",
+            "REF-QR",
+            200_000,
+            "pending",
+            Instructions {
+                payment_method: Some("SP"),
+                va_number: None,
+                qr_string: Some("000201010212"),
+                app_url: Some("https://app.example.test/pay"),
+                expires_at: Some("2026-12-31T00:00:00Z".into()),
+            },
+        );
+        assert_eq!(qris["qr_string"], "000201010212");
+        assert_eq!(qris["app_url"], "https://app.example.test/pay");
+        assert!(qris.get("va_number").is_none());
+
+        let vc = reply(
+            id,
+            "https://pay.example.test/vc",
+            "REF-VC",
+            100_000,
+            "pending",
+            Instructions {
+                payment_method: Some("VC"),
+                va_number: Some(""),
+                qr_string: Some(""),
+                app_url: Some(""),
+                expires_at: Some("2026-12-31T00:00:00Z".into()),
+            },
+        );
+        assert_eq!(vc["payment_method"], "VC");
+        assert!(vc.get("va_number").is_none());
+        assert!(vc.get("qr_string").is_none());
+        assert!(vc.get("app_url").is_none());
+        assert_eq!(vc["expires_at"], "2026-12-31T00:00:00Z");
     }
-    Ok(())
 }
