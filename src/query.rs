@@ -176,3 +176,104 @@ impl Filters {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_defaults_bounds_and_response_shape() {
+        let p = Params::new(None).page().unwrap();
+        assert_eq!((p.number, p.size, p.offset()), (1, 20, 0));
+
+        let p = Params::new(Some("page=3&page_size=25".into()))
+            .page()
+            .unwrap();
+        assert_eq!((p.number, p.size, p.offset()), (3, 25, 50));
+        let body = p.response(vec![serde_json::json!({"id": 1})], 51);
+        assert_eq!(body["pagination"]["total_pages"], 3);
+        assert_eq!(body["pagination"]["total_items"], 51);
+
+        let exact = Page {
+            number: 1,
+            size: 10,
+        }
+        .response(vec![], 20);
+        assert_eq!(exact["pagination"]["total_pages"], 2);
+
+        for bad in [
+            "page=0",
+            "page=-1",
+            "page=abc",
+            "page_size=0",
+            "page_size=101",
+        ] {
+            assert!(Params::new(Some(bad.into())).page().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn range_validates_bounds_and_format() {
+        let (a, b) = Params::new(None)
+            .range("from", "to", "bad")
+            .expect("default 30d window");
+        assert_eq!((b - a).whole_days(), 29);
+
+        let (a, b) = Params::new(Some("from=2026-01-01&to=2026-01-31".into()))
+            .range("from", "to", "bad")
+            .unwrap();
+        assert_eq!((b - a).whole_days(), 30);
+
+        for bad in [
+            "from=2026-02-01&to=2026-01-01",
+            "from=2025-01-01&to=2026-01-03",
+            "from=2026-13-01&to=2026-12-01",
+        ] {
+            assert!(
+                Params::new(Some(bad.into()))
+                    .range("from", "to", "bad")
+                    .is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn filters_validate_status_date_basis_and_uuids() {
+        let export_defaults = Params::new(None).filters(true).unwrap();
+        assert_eq!(export_defaults.status, "paid");
+        assert_eq!(export_defaults.column, "paid_at");
+        assert!(export_defaults.from.is_some() && export_defaults.to.is_some());
+
+        let list_defaults = Params::new(None).filters(false).unwrap();
+        assert_eq!(list_defaults.status, "");
+        assert_eq!(list_defaults.column, "created_at");
+
+        let sid = Uuid::new_v4();
+        let eid = Uuid::new_v4();
+        let ok = Params::new(Some(format!(
+            "status=refunded&date_by=paid_at&student_id={sid}&enrollment_id={eid}&date_from=2026-01-01&date_to=2026-01-02&search=ORD"
+        )))
+        .filters(false)
+        .unwrap();
+        assert_eq!(ok.status, "refunded");
+        assert_eq!(ok.student, Some(sid));
+        assert_eq!(ok.enrollment, Some(eid));
+        assert_eq!(ok.search, "ORD");
+
+        for bad in [
+            "status=unknown",
+            "date_by=updated_at",
+            "student_id=not-a-uuid",
+            "enrollment_id=123",
+            "date_from=01-01-2026",
+            "date_to=bad",
+            "page_size=500",
+        ] {
+            assert!(
+                Params::new(Some(bad.into())).filters(false).is_err(),
+                "{bad}"
+            );
+        }
+    }
+}

@@ -404,10 +404,61 @@ async fn lifecycle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderValue;
+
     #[test]
     fn short_accounts_are_fully_masked() {
+        assert_eq!(mask(""), "****");
         assert_eq!(mask("1234"), "****");
         assert_eq!(mask("12"), "****");
+        assert_eq!(mask("12345"), "*2345");
         assert_eq!(mask("12345678"), "****5678");
+        assert_eq!(mask("1234567890123456"), "************3456");
+    }
+
+    #[test]
+    fn id_rejects_invalid_and_nil_uuids() {
+        let valid = Uuid::new_v4();
+        assert_eq!(id(&valid.to_string(), "bad").ok(), Some(valid));
+        assert!(id(&Uuid::nil().to_string(), "bad").is_err());
+        assert!(id("not-a-uuid", "bad").is_err());
+    }
+
+    #[tokio::test]
+    async fn internal_credential_supports_rotation_and_fails_closed() {
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://keltest@127.0.0.1:55493/kel_billing_test")
+            .unwrap();
+        let service = Service {
+            db,
+            internal: std::sync::Arc::from(b"new-cred".as_slice()),
+            internal_previous: Some(std::sync::Arc::from(b"old-cred".as_slice())),
+            secret: std::sync::Arc::from(b"jwt".as_slice()),
+            secret_previous: None,
+            identity: tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
+            timeout: std::time::Duration::from_secs(1),
+        };
+
+        assert!(!credential_matches(b"", b""));
+        assert!(internal(&service, &HeaderMap::new()).is_err());
+
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-internal-service-credential",
+            HeaderValue::from_static("new-cred"),
+        );
+        assert!(internal(&service, &h).is_ok());
+
+        h.insert(
+            "x-internal-service-credential",
+            HeaderValue::from_static("old-cred"),
+        );
+        assert!(internal(&service, &h).is_ok());
+
+        h.insert(
+            "x-internal-service-credential",
+            HeaderValue::from_static("wrong-cred"),
+        );
+        assert!(internal(&service, &h).is_err());
     }
 }

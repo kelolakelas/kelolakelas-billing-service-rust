@@ -21,7 +21,7 @@ use std::{sync::Arc, time::Duration};
 use tonic::transport::{Channel, Endpoint};
 use uuid::Uuid;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Error(StatusCode, &'static str);
 type Result<T> = std::result::Result<T, Error>;
 impl IntoResponse for Error {

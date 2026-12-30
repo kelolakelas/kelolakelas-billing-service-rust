@@ -386,3 +386,38 @@ async fn delete_voucher(
     tx.commit().await.map_err(|_| VOUCHER_ERROR)?;
     Ok(success("Voucher deleted successfully", Value::Null))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_trims_and_rejects_empty_or_oversized() {
+        assert_eq!(
+            field(Some(" BCA ".into()), None, "bank_code")
+                .ok()
+                .as_deref(),
+            Some("BCA")
+        );
+        assert!(field(Some("   ".into()), None, "bank_code").is_err());
+        assert!(field(Some("a".repeat(256)), None, "bank_code").is_err());
+        assert!(field(None, None, "bank_code").is_err());
+    }
+
+    #[test]
+    fn date_parses_rfc3339_utc_and_rejects_invalid() {
+        let parsed = date(Some("2026-06-15T10:30:00+07:00".into()), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed, time::macros::datetime!(2026-06-15 03:30:00));
+        assert!(date(None, None).unwrap().is_none());
+        assert!(date(Some("2026-06-15".into()), None).is_err());
+    }
+
+    #[test]
+    fn parse_deserializes_valid_and_rejects_malformed_json() {
+        let ok: Bank = parse(&Bytes::from_static(br#"{"bank_code":"BCA"}"#), BAD_ACCOUNT).unwrap();
+        assert_eq!(ok.bank_code.as_deref(), Some("BCA"));
+        assert!(parse::<Bank>(&Bytes::from_static(b"{"), BAD_ACCOUNT).is_err());
+    }
+}
