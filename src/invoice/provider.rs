@@ -190,13 +190,22 @@ impl Settings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Policy {
+    pub version: i64,
+    pub bps: i64,
+    pub fixed: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Fee {
     pub version: i64,
     pub bps: i64,
     pub fixed: i64,
     pub amount: i64,
 }
-pub(super) async fn fee(service: &Service, gross: i64, gateway: i64) -> Result<Fee> {
+
+pub(super) async fn fee_policy(service: &Service) -> Result<Policy> {
     let mut client = tonic::client::Grpc::new(service.identity.clone());
     let reply = tokio::time::timeout(service.timeout, async {
         client.ready().await.map_err(|_| FEE)?;
@@ -224,28 +233,42 @@ pub(super) async fn fee(service: &Service, gross: i64, gateway: i64) -> Result<F
         }
         _ => Err(FEE),
     };
-    let (version, bps, fixed) = (
-        field("applied_version")?,
-        field("percent_bps")?,
-        field("fixed_fee")?,
-    );
-    if bps > 2000 || fixed > 50000 || gross <= 0 {
+    let policy = Policy {
+        version: field("applied_version")?,
+        bps: field("percent_bps")?,
+        fixed: field("fixed_fee")?,
+    };
+    if policy.bps > 2000 || policy.fixed > 50000 {
+        return Err(FEE);
+    }
+    Ok(policy)
+}
+
+pub(super) fn apply_fee(policy: &Policy, gross: i64, gateway: i64) -> Result<Fee> {
+    if policy.bps > 2000 || policy.fixed > 50000 || gross <= 0 {
         return Err(FEE);
     }
     let scaled = gross
-        .checked_mul(bps)
-        .filter(|v| *v <= i64::MAX - fixed)
+        .checked_mul(policy.bps)
+        .filter(|v| *v <= i64::MAX - policy.fixed)
         .ok_or(FEE)?;
-    let amount = scaled / 10000 + fixed;
+    let amount = scaled / 10000 + policy.fixed;
     if amount > gross || gateway > gross - amount {
         return Err(EXCEEDS);
     }
     Ok(Fee {
-        version,
-        bps,
-        fixed,
+        version: policy.version,
+        bps: policy.bps,
+        fixed: policy.fixed,
         amount,
     })
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) async fn fee(service: &Service, gross: i64, gateway: i64) -> Result<Fee> {
+    let policy = fee_policy(service).await?;
+    apply_fee(&policy, gross, gateway)
 }
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|x| format!("{x:02x}")).collect()
@@ -540,6 +563,50 @@ mod tests {
                     tx_id,
                 )
                 .await
+        );
+    }
+
+    #[test]
+    fn apply_fee_computes_and_enforces_limits() {
+        let policy = Policy {
+            version: 3,
+            bps: 250,
+            fixed: 1000,
+        };
+        let fee = apply_fee(&policy, 100_000, 4000).unwrap();
+        assert_eq!(fee.version, 3);
+        assert_eq!(fee.bps, 250);
+        assert_eq!(fee.fixed, 1000);
+        assert_eq!(fee.amount, 3500);
+
+        // Gateway fee exceeds remaining amount after platform fee.
+        assert!(apply_fee(&policy, 10_000, 9000).is_err());
+        // Zero/negative gross rejected.
+        assert!(apply_fee(&policy, 0, 0).is_err());
+        // Out-of-bounds policy rejected.
+        assert!(
+            apply_fee(
+                &Policy {
+                    version: 1,
+                    bps: 2001,
+                    fixed: 0
+                },
+                100_000,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            apply_fee(
+                &Policy {
+                    version: 1,
+                    bps: 0,
+                    fixed: 50_001
+                },
+                100_000,
+                0
+            )
+            .is_err()
         );
     }
 }
