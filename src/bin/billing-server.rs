@@ -58,6 +58,7 @@ async fn main() -> Result<(), &'static str> {
         parse_max_connections(env::var("DB_MAX_CONNECTIONS").ok().as_deref(), 100)?;
     let db = PgPoolOptions::new()
         .max_connections(db_max_connections)
+        .acquire_timeout(Duration::from_secs(5))
         .connect_with(options.options([
             ("timezone", "UTC"),
             (

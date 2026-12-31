@@ -60,9 +60,9 @@ fn title(input: &Request) -> String {
 
 async fn create(
     tx: &mut Transaction<'_, Postgres>,
-    service: &Service,
     settings: &provider::Settings,
     req: &Request,
+    policy: Option<&provider::Policy>,
 ) -> Result<()> {
     let (voucher, discount) = if req.voucher_code.trim().is_empty() {
         (None, 0)
@@ -78,7 +78,7 @@ async fn create(
         (Some(id), amount)
     };
     let gross = req.subtotal_amount - discount;
-    let fee = provider::fee(service, gross, req.payment_gateway_fee).await?;
+    let fee = provider::apply_fee(policy.ok_or(FEE)?, gross, req.payment_gateway_fee)?;
     let name = title(req);
     let months = match req.billing_cycle.as_str() {
         "monthly" => 1,
@@ -132,6 +132,10 @@ async fn acquire(
     settings: &provider::Settings,
     req: &Request,
 ) -> Result<Outcome> {
+    // Fetch fee policy before opening the transaction so we never hold
+    // advisory/voucher locks across the Identity gRPC call. Existing invoices
+    // do not need the policy, so tolerate an unavailable Identity here.
+    let policy = provider::fee_policy(service).await.ok();
     let mut tx = service.db.begin().await.map_err(|_| FAILED)?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,162))")
         .bind(req.enrollment_id.to_string())
@@ -189,7 +193,7 @@ async fn acquire(
                 .unwrap_or_else(|| "VC".into()),
         )
     } else {
-        create(&mut tx, service, settings, req).await?;
+        create(&mut tx, settings, req, policy.as_ref()).await?;
         (
             req.enrollment_id,
             req.enrollment_id.to_string(),
